@@ -249,7 +249,7 @@ dependencies:
       type: service
     version: 1.23.1
   kilrah/esp_usb_host_atapi:
-    component_hash: 024269cc4e357c59e4a186d319ce6e7ed3e53b238783c463ded1ea6fed95a52a
+    component_hash: 367b6d8a9367aeffb06867489010bc89322734fd55295935dedec3cd5961bb50
     dependencies:
     - name: idf
       version: '>=6.0'
@@ -265,7 +265,7 @@ dependencies:
     - esp32s3
     - esp32p4
     - esp32s31
-    version: a14200871fc00638b5f5c99aff640665dc2c1ea9
+    version: 90b561e43b48c50c78facc47db42e89eb7efd827
   lvgl/lvgl:
     component_hash: 17e68bfd21f0edf4c3ee838e2273da840bf3930e5dbc3bfa6c1190c3aed41f9f
     dependencies: []
@@ -288,6 +288,6 @@ direct_dependencies:
 - joltwallet/littlefs
 - kilrah/esp_usb_host_atapi
 - lvgl/lvgl
-manifest_hash: 16e9887c4738043727d1dee446b2e8b32b73cbb3f8d23291c389add634c46605
+manifest_hash: 8c31531d4cd5f29f1255120488b196450c6e9e2d78b851c162e1560799a430df
 target: esp32p4
 version: 3.0.0
