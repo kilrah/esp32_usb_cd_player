@@ -31,19 +31,22 @@
 #include "board.h"
 #include "disc_fs.h"
 #include "video.h"
+#include "dvd_ifo.h"
+#include "dvd_audio.h"
 
 static const char *TAG = "video";
 
 #define PACK          2048
 #define CHUNK_PACKS   32
-#define N_CHUNKS      8
+#define N_CHUNKS      24     /* 1.5 MB read ahead: the audio is taken out as soon as it is read */
 /* Decode-ahead buffer: as many converted frames as PSRAM allows (622 KB each), keeping POOL_RESERVE free. The decoder
  * is well ahead of real time on most content; the buffer absorbs heavy scenes, and B pictures are only skipped when
  * it runs low. */
 #define MAX_POOL      40
 #define POOL_RESERVE  (4 * 1024 * 1024)
-#define FRAMES_HELD   5      /* not in the display queue: 3 held by libmpeg2, 1 deferred B, 1 being shown */
+#define FRAMES_HELD   6      /* not in the display queue: 3 held by libmpeg2, 1 deferred B, 1 on screen, 1 being drawn */
 #define LOW_WATER     4      /* queued frames below which B pictures are skipped */
+#define AV_TOLERANCE_MS 30   /* picture vs sound before the display timing is corrected by a refresh */
 #define PREROLL_MAX_MS 5000
 #define RESYNC_REFRESHES 25  /* half a second behind at 50 Hz: give up catching up */
 /* When the decoder keeps up, the display takes the next picture from the queue right after a flip, 2 refreshes
@@ -56,6 +59,7 @@ static const char *TAG = "video";
 typedef struct {
     uint8_t *data;
     uint32_t len;     /* 0: end of file */
+    int16_t cell;     /* title playback: cell the sectors belong to (-1: playing a file) */
 } chunk_t;
 
 typedef struct {
@@ -63,13 +67,17 @@ typedef struct {
     uint8_t refs;     /* REF_DEC | REF_DISP */
     uint8_t fields;   /* display duration in fields (2, or 3 with repeat_first_field) */
     bool skipped;     /* B picture not decoded (decoder behind): not shown, the previous one stays longer */
+    bool tagged;      /* tag_ms is valid: title time of the VOBU the picture starts in */
+    uint32_t tag_ms;
+    bool has_pts;
+    uint32_t pts;     /* presentation time stamp (90 kHz) */
 } frame_t;
 #define REF_DEC  1
 #define REF_DISP 2
 
 typedef struct {
     int64_t us_decode, us_demux, us_repack, us_ppa;
-    uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms;
+    uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
 } stats_t;
 
@@ -81,6 +89,34 @@ static struct {
     SemaphoreHandle_t free_frames, frame_lock, done;
     frame_t frames[MAX_POOL];
     int pool_n;             /* frames allocated */
+    /* DVD title playback */
+    dvd_disc_t *disc;       /* title list, read when needed (disc_gen: mount it belongs to) */
+    uint32_t disc_gen;
+    dvd_title_t *title;     /* the title being played (loaded, kept for the next start) */
+    bool title_mode;        /* playing a title (else a file: path) */
+    int start_cell;
+    uint32_t start_lba, start_ms;
+    volatile uint32_t pos_ms; /* title time of the picture on screen */
+    volatile bool paused;
+    bool keep_ui;           /* stopping for a seek: the video screen and the last picture stay */
+    bool seamless;          /* this start continues on the picture left on screen */
+    bool ui_video;          /* the UI is in video mode (enter hook called) */
+    bool no_audio;          /* test (api/video?audio=0): video only */
+    bool repack_mode;       /* conversion to the PPA format on the display core (core 0, default) instead of
+                             * in the decoder (api/video?conv=0): frames are planar, the display task repacks.
+                             * Measured on heavy content (V3): 4x fewer skipped B pictures, the decoder's core
+                             * being the bottleneck */
+    volatile bool av_behind; /* video behind the audio: skip B pictures */
+    volatile int32_t av_diff_ms;
+    uint32_t nav_ms;        /* title time of the last navigation pack, for the next picture */
+    bool nav_pending;
+    /* overlay (transport bar): RGB565, full width, rows ov_y .. ov_y + ov_h - 1, blended over the video */
+    const uint16_t *ov_buf;
+    int ov_y, ov_h;
+    volatile bool ov_visible;
+    volatile uint32_t ov_gen;   /* incremented when the overlay changes: recomposited over a paused picture */
+    ppa_client_handle_t ppa_blend;
+    uint32_t title_gen;     /* mount the loaded title belongs to */
     int preroll;            /* queued frames before playback starts */
     volatile bool showing;  /* pre-roll done */
     uint8_t *packed;
@@ -99,6 +135,7 @@ static struct {
     ppa_client_handle_t ppa_srm, ppa_fill;
 } V;
 
+static void leave_ui(void);
 static int conv_packed(int stage, void *id, const mpeg2_sequence_t *seq, int stride, uint32_t accel, void *arg,
                        mpeg2_convert_init_t *result);
 
@@ -148,12 +185,100 @@ static void frame_ref(int idx, uint8_t ref)
 /* Reader                                                                   */
 /* ------------------------------------------------------------------------ */
 
+/** PTS of an MPEG-2 PES header at p (00 00 01 sid len16 flags...): false if it has none */
+static bool pes_pts(const uint8_t *p, uint32_t len, uint32_t *pts)
+{
+    if (len < 8 || !(p[7] & 0x80)) {
+        return false;
+    }
+    const uint8_t *t = p + 9;
+    *pts = ((uint32_t)(t[0] >> 1) & 7) << 30 | (uint32_t)t[1] << 22 | (uint32_t)(t[2] >> 1) << 15 |
+           (uint32_t)t[3] << 7 | t[4] >> 1;
+    return true;
+}
+
+/**
+ * The selected audio stream goes to the audio module as soon as it is read: the reader runs ahead of the video
+ * pipeline (which is paced by the display), so the sound always has data buffered.
+ */
+static void feed_audio(const uint8_t *buf, uint32_t len)
+{
+    uint8_t sub = dvd_audio_substream();
+    if (!sub) {
+        return;
+    }
+    for (uint32_t off = 0; off + PACK <= len; off += PACK) {
+        const uint8_t *p = buf + off;
+        if (p[0] || p[1] || p[2] != 1 || p[3] != 0xBA) {
+            continue;
+        }
+        uint32_t o = 14 + (p[13] & 7);
+        while (o + 9 <= PACK && p[o] == 0 && p[o + 1] == 0 && p[o + 2] == 1) {
+            uint32_t plen = (p[o + 4] << 8) | p[o + 5];
+            if (o + 6 + plen > PACK) {
+                break;
+            }
+            if (p[o + 3] == 0xBD) {
+                /* private stream 1: sub-stream id, then for AC-3: frame count, first access unit (2 bytes) */
+                uint32_t h = o + 9 + p[o + 8];
+                if (h + 4 <= o + 6 + plen && p[h] == sub) {
+                    uint32_t pts = 0;
+                    bool has_pts = pes_pts(p + o, plen, &pts);
+                    dvd_audio_feed(p + h + 4, o + 6 + plen - (h + 4), has_pts, pts);
+                }
+            }
+            o += 6 + plen;
+        }
+    }
+}
+
+/** Title playback: read the cells from the start position, sector ranges straight from the drive */
+static void read_title(void)
+{
+    atapi_host_device_handle_t dev = disc_fs_device();
+    int cell = V.start_cell;
+    uint32_t lba = V.start_lba;
+    esp_err_t err = ESP_OK;
+    while (!V.stop && cell < V.title->n_cells) {
+        const dvd_cell_t *c = &V.title->cells[cell];
+        if (lba > c->last_lba) {
+            if (++cell < V.title->n_cells) {
+                lba = V.title->cells[cell].first_lba;
+            }
+            continue;
+        }
+        chunk_t ch;
+        if (xQueueReceive(V.free_chunks, &ch, pdMS_TO_TICKS(200)) != pdTRUE) {
+            continue;
+        }
+        uint32_t n = MIN((uint32_t)CHUNK_PACKS, c->last_lba - lba + 1);
+        err = atapi_host_read_data(dev, lba, n, ch.data);
+        if (err != ESP_OK) {
+            snprintf(V.error, sizeof(V.error), "read LBA %"PRIu32": %s", lba, esp_err_to_name(err));
+            xQueueSend(V.free_chunks, &ch, 0);
+            break;
+        }
+        ch.len = n * PACK;
+        ch.cell = cell;
+        feed_audio(ch.data, ch.len);
+        V.st.bytes += ch.len;
+        lba += n;
+        xQueueSend(V.full_chunks, &ch, portMAX_DELAY);
+    }
+}
+
 static void reader_task(void *arg)
 {
     atapi_fs_handle_t fs = disc_fs_get();
     atapi_fs_file_t *f = NULL;
-    esp_err_t err = fs ? atapi_fs_open(fs, V.path, &f) : ESP_ERR_NOT_FOUND;
-    if (err != ESP_OK) {
+    esp_err_t err = fs ? ESP_OK : ESP_ERR_NOT_FOUND;
+    if (fs && V.title_mode) {
+        read_title();
+        err = ESP_FAIL; /* done */
+    } else if (fs) {
+        err = atapi_fs_open(fs, V.path, &f);
+    }
+    if (err != ESP_OK && err != ESP_FAIL) {
         snprintf(V.error, sizeof(V.error), "open %s: %s", V.path, esp_err_to_name(err));
     }
     while (err == ESP_OK && !V.stop) {
@@ -167,13 +292,14 @@ static void reader_task(void *arg)
             snprintf(V.error, sizeof(V.error), "read: %s", esp_err_to_name(err));
         }
         c.len = n;
+        c.cell = -1;
         V.st.bytes += n;
         if (n == 0) {
             break;
         }
         xQueueSend(V.full_chunks, &c, portMAX_DELAY);
     }
-    chunk_t end = {.data = NULL, .len = 0};
+    chunk_t end = {.data = NULL, .len = 0, .cell = -1};
     xQueueSend(V.full_chunks, &end, portMAX_DELAY);
     if (f) {
         atapi_fs_close(f);
@@ -258,11 +384,11 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             V.period_us = s->frame_period / 27;
             /* sequence_display aspect: pixel_width/height give the sample aspect ratio */
             V.aspect = (s->pixel_width * s->picture_width * 9 > s->pixel_height * s->picture_height * 14) ? 3 : 2;
-            if (mpeg2_convert(d, conv_packed, NULL) != 0) {
+            if (!V.repack_mode && mpeg2_convert(d, conv_packed, NULL) != 0) {
                 snprintf(V.error, sizeof(V.error), "unsupported chroma format / width");
                 return false;
             }
-            mpeg2_custom_fbuf(d, 1); /* our frames hold the converted (packed) pictures */
+            mpeg2_custom_fbuf(d, 1); /* our frames hold the converted (packed) or planar pictures */
             break;
         }
         case STATE_PICTURE: {
@@ -279,9 +405,14 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             V.frames[idx].fields = p->nb_fields ? p->nb_fields : 2;
             /* Behind schedule: don't decode B pictures (nothing refers to them) until the display has caught up */
             bool skip = (p->flags & PIC_MASK_CODING_TYPE) == PIC_FLAG_CODING_TYPE_B && !V.fast && V.skip_b && V.showing &&
-                        (V.lag >= LAG_SKIP || uxQueueMessagesWaiting(V.display_q) < LOW_WATER);
+                        (V.lag >= LAG_SKIP || uxQueueMessagesWaiting(V.display_q) < LOW_WATER || V.av_behind);
             mpeg2_skip(d, skip);
             V.frames[idx].skipped = skip;
+            bool tags = (p->flags & PIC_FLAG_TAGS) != 0;
+            V.frames[idx].tagged = tags && (p->tag & 0x80000000u);
+            V.frames[idx].tag_ms = p->tag & 0x7FFFFFFF;
+            V.frames[idx].has_pts = tags && p->tag2;
+            V.frames[idx].pts = p->tag2;
             mpeg2_set_buf(d, V.frames[idx].buf, (void *)(intptr_t)(idx + 1));
             if (info->display_fbuf != disp0) {
                 s_defer_disp = fbuf_index(info->display_fbuf);
@@ -339,6 +470,23 @@ static void decoder_task(void *arg)
                 if (o + 6 + len > PACK) {
                     break;
                 }
+                if (sid == 0xBF && len >= 33 && p[o + 6] == 0x01 && c.cell >= 0 && V.title) {
+                    /* DSI packet of a navigation pack: DSI_GI c_eltm (cell elapsed time, BCD) at +29 */
+                    const uint8_t *t = p + o + 6 + 29;
+                    unsigned fps = (t[3] >> 6) == 3 ? 30 : 25;
+#define BCD(b) (((b) >> 4) * 10 + ((b) & 15))
+                    uint32_t ms = ((BCD(t[0]) * 60 + BCD(t[1])) * 60 + BCD(t[2])) * 1000 + BCD(t[3] & 0x3F) * 1000 / fps;
+#undef BCD
+                    V.nav_ms = V.title->cells[c.cell].start_ms + ms;
+                    V.nav_pending = true;
+                }
+                uint32_t pts = 0;
+                bool has_pts = sid == 0xE0 && pes_pts(p + o, len, &pts);
+                if (sid == 0xE0 && (has_pts || V.nav_pending)) {
+                    /* the next picture starting in this packet: title time (bit 31: from a navigation pack), PTS */
+                    mpeg2_tag_picture(d, V.nav_pending ? (V.nav_ms | 0x80000000u) : 0, has_pts ? pts : 0);
+                    V.nav_pending = false;
+                }
                 if (sid == 0xE0 && len >= 3) {
                     if ((p[o + 6] & 0x30) && !warned_scrambled) {
                         ESP_LOGW(TAG, "Video is CSS-scrambled: not supported");
@@ -372,7 +520,7 @@ static void decoder_task(void *arg)
         xQueueSend(V.free_chunks, &c, 0);
     }
     xSemaphoreGive(V.done);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL); /* created WithCaps */
 }
 
 /* ------------------------------------------------------------------------ */
@@ -460,8 +608,41 @@ static float floor16(float s)
     return (float)(int)(s * 16) / 16;
 }
 
+/* Repack mode: planar I420 -> packed (as conv_copy, for a whole frame), on the display core */
+static void repack(const frame_t *f, uint8_t *out)
+{
+    const unsigned w = V.w, h = V.h, cw = V.chroma_w;
+    for (unsigned y = 0; y < h; y += 2) {
+        const uint32_t *y0 = (const uint32_t *)(f->buf[0] + y * w), *y1 = (const uint32_t *)((const uint8_t *)y0 + w);
+        const uint32_t *u = (const uint32_t *)(f->buf[1] + (y / 2) * cw);
+        const uint32_t *v = (const uint32_t *)(f->buf[2] + (y / 2) * cw);
+        uint32_t *o0 = (uint32_t *)(out + (size_t)y * w * 3 / 2), *o1 = (uint32_t *)((uint8_t *)o0 + w * 3 / 2);
+        for (unsigned x = 0; x < w; x += 8) {
+            uint32_t a = *y0++, b = *y0++, c = *u++;
+            o0[0] = (c & 0xFF) | ((a & 0xFFFF) << 8) | ((c & 0xFF00) << 16);
+            o0[1] = (a >> 16) | (c & 0xFF0000) | (b << 24);
+            o0[2] = ((b >> 8) & 0xFF) | ((c >> 24) << 8) | (b & 0xFFFF0000);
+            o0 += 3;
+            a = *y1++;
+            b = *y1++;
+            c = *v++;
+            o1[0] = (c & 0xFF) | ((a & 0xFFFF) << 8) | ((c & 0xFF00) << 16);
+            o1[1] = (a >> 16) | (c & 0xFF0000) | (b << 24);
+            o1[2] = ((b >> 8) & 0xFF) | ((c >> 24) << 8) | (b & 0xFFFF0000);
+            o1 += 3;
+        }
+    }
+}
+
 static void show(const frame_t *f, void *fb)
 {
+    const uint8_t *in = f->buf[0];
+    if (V.repack_mode) {
+        int64_t t0 = esp_timer_get_time();
+        repack(f, V.packed);
+        V.st.us_repack += esp_timer_get_time() - t0;
+        in = V.packed;
+    }
     int64_t t1 = esp_timer_get_time();
 
     float sy = floor16(MIN((float)BOARD_LCD_V_RES / V.h, 4.0f));
@@ -474,7 +655,7 @@ static void show(const frame_t *f, void *fb)
     unsigned out_w = V.w * sx;
     ppa_srm_oper_config_t op = {
         .in = {
-            .buffer = f->buf[0], .pic_w = V.w, .pic_h = V.h, .block_w = V.w, .block_h = V.h,
+            .buffer = in, .pic_w = V.w, .pic_h = V.h, .block_w = V.w, .block_h = V.h,
             .srm_cm = PPA_SRM_COLOR_MODE_YUV420, .yuv_range = PPA_COLOR_RANGE_LIMIT, .yuv_std = PPA_COLOR_CONV_STD_RGB_YUV_BT601,
         },
         .out = {
@@ -527,21 +708,113 @@ static void wait_refresh(uint32_t target)
     }
 }
 
+/** The overlay over the bar rows of @p fb (in place), translucent */
+static void blend_overlay(void *fb)
+{
+    ppa_blend_oper_config_t op = {
+        .in_bg = {
+            .buffer = fb, .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
+            .block_w = BOARD_LCD_H_RES, .block_h = V.ov_h, .block_offset_x = 0, .block_offset_y = V.ov_y,
+            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+        },
+        .in_fg = {
+            .buffer = V.ov_buf, .pic_w = BOARD_LCD_H_RES, .pic_h = V.ov_h,
+            .block_w = BOARD_LCD_H_RES, .block_h = V.ov_h, .block_offset_x = 0, .block_offset_y = 0,
+            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+        },
+        .out = {
+            .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
+            .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES, .block_offset_x = 0, .block_offset_y = V.ov_y,
+            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+        },
+        .bg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
+        .fg_alpha_update_mode = PPA_ALPHA_FIX_VALUE,
+        .fg_alpha_fix_val = 215,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    esp_err_t err = ppa_do_blend(V.ppa_blend, &op);
+    if (err != ESP_OK && !V.error[0]) {
+        snprintf(V.error, sizeof(V.error), "PPA blend: %s", esp_err_to_name(err));
+    }
+}
+
+/* The panel's 3 frame buffers and their state (display task only) */
+static struct {
+    esp_lcd_panel_handle_t panel;
+    void *fbs[3];
+    int shown;
+    uint32_t free_at[3];     /* refresh count from which buffer i is certainly not scanned any more */
+    uint32_t ov_seen;        /* overlay generation in the picture on screen */
+    bool ov_in[3];           /* buffer i has the overlay in it (also over the borders around the picture) */
+} D;
+
+/** Black rows (the bar's, over the borders the picture doesn't cover) */
+static void clear_rows(void *fb, int y, int h)
+{
+    ppa_fill_oper_config_t fill = {
+        .out = {
+            .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
+            .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES, .block_offset_x = 0, .block_offset_y = y,
+            .fill_cm = PPA_FILL_COLOR_MODE_RGB565,
+        },
+        .fill_block_w = BOARD_LCD_H_RES, .fill_block_h = h,
+        .fill_argb_color = {.val = 0xFF000000},
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    ppa_do_fill(V.ppa_fill, &fill);
+}
+
+/** Draw @p f (+ the overlay) into the next buffer; returns it (flip with flip()) */
+static int compose(const frame_t *f)
+{
+    int back = (D.shown + 1) % 3;
+    wait_refresh(D.free_at[back]);
+    bool ov = V.ov_visible && V.ov_buf;
+    if (!ov && D.ov_in[back]) {
+        clear_rows(D.fbs[back], V.ov_y, V.ov_h); /* the picture doesn't cover the borders: remove the old bar */
+    }
+    show(f, D.fbs[back]);
+    D.ov_seen = V.ov_gen;
+    if (ov) {
+        blend_overlay(D.fbs[back]);
+    }
+    D.ov_in[back] = ov;
+    return back;
+}
+
+/** Flip @p back in now (takes effect at the end of the frame being sent); returns the refresh count before */
+static uint32_t flip(int back)
+{
+    /* The DMA takes the new buffer when the frame being sent ends. If that happened between c0 and c1, the flip
+     * may already be in effect, or only at the next end: assume the later one. */
+    uint32_t c0 = board_lcd_refresh_count();
+    esp_lcd_panel_draw_bitmap(D.panel, 0, 0, BOARD_LCD_H_RES, BOARD_LCD_V_RES, D.fbs[back]);
+    uint32_t c1 = board_lcd_refresh_count();
+    D.free_at[D.shown] = c0 + (c1 == c0 ? 1 : 2);
+    D.shown = back;
+    return c0;
+}
+
 static void display_task(void *arg)
 {
-    esp_lcd_panel_handle_t panel = board_lcd_panel();
-    void *fbs[3] = {NULL, NULL, NULL};
-    esp_lcd_dpi_panel_get_frame_buffer(panel, 3, &fbs[0], &fbs[1], &fbs[2]);
-    for (int i = 0; i < 3; i++) {
-        clear_screen(fbs[i]);
-    }
+    D.panel = board_lcd_panel();
+    esp_lcd_dpi_panel_get_frame_buffer(D.panel, 3, &D.fbs[0], &D.fbs[1], &D.fbs[2]);
+    if (!V.seamless) {
+        for (int i = 0; i < 3; i++) {
+            clear_screen(D.fbs[i]);
+            D.free_at[i] = 0;
+            D.ov_in[i] = false;
+        }
+        D.shown = 0;
+    } /* else the last picture stays on screen until the first new one */
     board_lcd_refresh_notify(xTaskGetCurrentTaskHandle());
     /*
      * Triple buffering: the panel scans one buffer, the next may be waiting to be flipped in, the PPA draws into
      * the third. The refresh counter counts frames the panel has received; while it is N, frame N+1 is being sent.
      * A flip (draw_bitmap with a frame buffer) takes effect when the frame being sent ends. So a picture due to be
-     * on screen from count S is flipped in while the count is S-1. free_at[i]: count from which buffer i is
-     * certainly not scanned any more.
+     * on screen from count S is flipped in while the count is S-1. The picture on screen stays referenced (held)
+     * until the next one replaces it: when paused, or when the overlay changes between pictures, it is drawn again
+     * with the new overlay.
      */
     /* pre-roll: let the decoder fill the queue first (it ends early at the end of the stream: the end marker counts) */
     int64_t t_pre = esp_timer_get_time();
@@ -551,13 +824,29 @@ static void display_task(void *arg)
     }
     V.st.preroll_ms = (esp_timer_get_time() - t_pre) / 1000;
     V.showing = true;
-    int shown = 0;
-    uint32_t free_at[3] = {0, 0, 0};
     uint32_t show_at = 0;
-    bool started = false;
+    bool started = false, was_paused = false, audio_started = false;
+    int held = -1;
     for (;;) {
+        if (V.paused && !V.stop) {
+            was_paused = true;
+            if (held >= 0 && V.ov_gen != D.ov_seen && !V.nodisp) {
+                flip(compose(&V.frames[held]));
+            }
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (was_paused) {
+            was_paused = false;
+            show_at = board_lcd_refresh_count() + 2; /* continue from now */
+        }
         int idx;
-        xQueueReceive(V.display_q, &idx, portMAX_DELAY);
+        if (xQueueReceive(V.display_q, &idx, pdMS_TO_TICKS(40)) != pdTRUE) {
+            if (held >= 0 && V.ov_gen != D.ov_seen && !V.nodisp && !V.stop) {
+                flip(compose(&V.frames[held])); /* waiting for the decoder: the overlay still follows */
+            }
+            continue;
+        }
         if (idx < 0) {
             break;
         }
@@ -576,35 +865,68 @@ static void display_task(void *arg)
             }
             V.lag = lag;
         }
-        if (f->skipped) {
-            V.st.skipped++;
-            show_at += f->fields; /* the previous picture stays on for this one's time */
-        } else if (!V.stop && !V.nodisp) {
-            int back = (shown + 1) % 3;
-            wait_refresh(free_at[back]);
-            show(f, fbs[back]);
-            if (!V.fast) {
-                if ((int32_t)(board_lcd_refresh_count() - (show_at - 1)) > 0) {
-                    V.st.late++;
-                    if (!V.skip_b) {
-                        /* without skipping: flip now and continue the cadence from here (the video falls behind) */
-                        show_at = board_lcd_refresh_count() + 1;
-                    } /* with skipping: flip now, the timeline stays; skipped B pictures catch up */
-                }
-                wait_refresh(show_at - 1);
-            }
-            uint32_t c0 = board_lcd_refresh_count();
-            esp_lcd_panel_draw_bitmap(panel, 0, 0, BOARD_LCD_H_RES, BOARD_LCD_V_RES, fbs[back]);
-            uint32_t c1 = board_lcd_refresh_count();
-            free_at[shown] = c0 + (c1 == c0 ? 1 : 2);
-            shown = back;
-            show_at = (V.fast ? c0 + 1 : show_at) + f->fields;
+        if (f->tagged) {
+            V.pos_ms = f->tag_ms;
+        } else if (V.period_us) {
+            V.pos_ms += V.period_us * f->fields / 2 / 1000;
         }
         V.st.displayed++;
-        frame_unref(idx, REF_DISP);
+        if (f->skipped || V.stop || V.nodisp) {
+            if (f->skipped) {
+                V.st.skipped++;
+                show_at += f->fields; /* the previous picture stays on for this one's time */
+            }
+            frame_unref(idx, REF_DISP);
+            continue;
+        }
+        if (!V.fast && f->has_pts) {
+            uint32_t a;
+            if (!audio_started) {
+                dvd_audio_go(f->pts); /* the sound starts with the first picture */
+                audio_started = true;
+            } else if (dvd_audio_clock(&a)) {
+                /* A/V sync: compare the picture's time with the sound at the refresh it is due */
+                int32_t until_ms = (int32_t)(show_at - board_lcd_refresh_count()) * 1000 / (int32_t)(V.refresh_hz + 0.5f);
+                int32_t diff = (int32_t)(f->pts - a) / 90 - until_ms; /* > 0: picture early */
+                if (diff > -2000 && diff < 2000) { /* larger: a time stamp discontinuity, ignore */
+                    if (diff > AV_TOLERANCE_MS) {
+                        show_at++;     /* one refresh later */
+                        V.st.av_hold++;
+                    } else if (diff < -AV_TOLERANCE_MS &&
+                               (int32_t)(show_at - 1 - board_lcd_refresh_count()) > 1) {
+                        show_at--;     /* one refresh earlier */
+                        V.st.av_advance++;
+                    }
+                    V.av_behind = diff < -2 * AV_TOLERANCE_MS;
+                    V.av_diff_ms = diff;
+                }
+            }
+        }
+        int back = compose(f);
+        if (!V.fast) {
+            if ((int32_t)(board_lcd_refresh_count() - (show_at - 1)) > 0) {
+                V.st.late++;
+                if (!V.skip_b) {
+                    /* without skipping: flip now and continue the cadence from here (the video falls behind) */
+                    show_at = board_lcd_refresh_count() + 1;
+                } /* with skipping: flip now, the timeline stays; skipped B pictures catch up */
+            }
+            wait_refresh(show_at - 1);
+        }
+        uint32_t c0 = flip(back);
+        show_at = (V.fast ? c0 + 1 : show_at) + f->fields;
+        if (held >= 0) {
+            frame_unref(held, REF_DISP);
+        }
+        held = idx;
+    }
+    if (held >= 0) {
+        frame_unref(held, REF_DISP);
     }
     board_lcd_refresh_notify(NULL);
-    board_lcd_set_refresh(0); /* panel default */
+    if (!V.keep_ui) {
+        board_lcd_set_refresh(0); /* panel default (a seek keeps the video rate) */
+    }
     xSemaphoreGive(V.done);
     vTaskDelete(NULL);
 }
@@ -613,12 +935,46 @@ static void display_task(void *arg)
 /* Control                                                                  */
 /* ------------------------------------------------------------------------ */
 
+static void (*s_ui_enter)(void), (*s_ui_leave)(void);
+static void leave_ui(void);
+
+void video_set_ui_hooks(void (*enter)(void), void (*leave)(void))
+{
+    s_ui_enter = enter;
+    s_ui_leave = leave;
+}
+
+/** Back to the normal UI (if it is in video mode) */
+static void leave_ui(void)
+{
+    if (!V.ui_video) {
+        return;
+    }
+    V.ui_video = false;
+    if (s_ui_leave) {
+        s_ui_leave();
+    } else {
+        lvgl_port_lock(0);
+        lvgl_port_resume();
+        lv_obj_invalidate(lv_screen_active());
+        lvgl_port_unlock();
+    }
+}
+
 static void control_task(void *arg)
 {
-    lvgl_port_lock(0);
-    lvgl_port_stop();
-    lvgl_port_unlock();
-    vTaskDelay(pdMS_TO_TICKS(50)); /* a flush in progress */
+    if (!V.ui_video) {
+        V.ui_video = true;
+        if (s_ui_enter) {
+            s_ui_enter(); /* the UI stops drawing to the panel (it may render the overlay) */
+        } else {
+            lvgl_port_lock(0);
+            lvgl_port_stop();
+            lvgl_port_unlock();
+        }
+        vTaskDelay(pdMS_TO_TICKS(50)); /* a flush in progress */
+    }
+    V.keep_ui = false;
 
     for (int i = 0; i < N_CHUNKS; i++) {
         chunk_t c = {.data = V.chunk_mem + i * CHUNK_PACKS * PACK};
@@ -626,7 +982,18 @@ static void control_task(void *arg)
     }
     V.t_start = V.t_last = esp_timer_get_time();
     xTaskCreatePinnedToCore(display_task, "vdisp", 4096, NULL, 6, NULL, 0);
-    xTaskCreatePinnedToCore(decoder_task, "vdec", 8192, NULL, 4, NULL, 1);
+    /* priority 1: below LVGL (2, same core): the UI and touch stay responsive while the decoder is busy */
+    /* The PIE IDCT keeps its scratch area on the stack, and PIE can't store to the LP SRAM (0x5010xxxx) that a
+     * plain internal allocation may return when internal RAM runs low: DMA-capable (HP) internal RAM only */
+    if (xTaskCreatePinnedToCoreWithCaps(decoder_task, "vdec", 8192, NULL, 1, NULL, 1,
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+        snprintf(V.error, sizeof(V.error), "no internal RAM for the decoder task");
+        ESP_LOGE(TAG, "%s", V.error);
+        V.stop = true;
+        int end = -1;
+        xQueueSend(V.display_q, &end, 0); /* lets the display task end */
+        xSemaphoreGive(V.done);            /* in place of the decoder */
+    }
     xTaskCreatePinnedToCore(reader_task, "vread", 4096, NULL, 7, NULL, 0);
     for (int i = 0; i < 3; i++) {
         xSemaphoreTake(V.done, portMAX_DELAY);
@@ -638,11 +1005,13 @@ static void control_task(void *arg)
     xQueueReset(V.free_chunks);
     xQueueReset(V.full_chunks);
     xQueueReset(V.display_q);
-    lvgl_port_lock(0);
-    lvgl_port_resume();
-    lv_obj_invalidate(lv_screen_active());
-    lvgl_port_unlock();
+    bool keep = V.keep_ui;
+    dvd_audio_stop(keep); /* a seek keeps the 48 kHz rate */
     V.running = false;
+    V.paused = false;
+    if (!keep) {
+        leave_ui();
+    }
     vTaskDelete(NULL);
 }
 
@@ -656,6 +1025,8 @@ static esp_err_t init_once(void)
         return ESP_ERR_NO_MEM;
     }
     const size_t frame_size = MAX_W * MAX_H * 3 / 2;
+    V.packed = heap_caps_aligned_alloc(128, frame_size, MALLOC_CAP_SPIRAM); /* repack mode's PPA input */
+    V.repack_mode = V.packed != NULL;
     while (V.pool_n < MAX_POOL &&
            heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > POOL_RESERVE + frame_size + 2 * 1024 * 1024 /* libmpeg2 */) {
         uint8_t *b = heap_caps_aligned_alloc(128, frame_size, MALLOC_CAP_SPIRAM); /* packed picture */
@@ -683,11 +1054,337 @@ static esp_err_t init_once(void)
     const ppa_client_config_t fill = {.oper_type = PPA_OPERATION_FILL};
     ESP_RETURN_ON_ERROR(ppa_register_client(&srm, &V.ppa_srm), TAG, "PPA SRM");
     ESP_RETURN_ON_ERROR(ppa_register_client(&fill, &V.ppa_fill), TAG, "PPA fill");
+    const ppa_client_config_t blend = {.oper_type = PPA_OPERATION_BLEND};
+    ESP_RETURN_ON_ERROR(ppa_register_client(&blend, &V.ppa_blend), TAG, "PPA blend");
     V.done = xSemaphoreCreateCounting(3, 0);
     return ESP_OK;
 }
 
+/** Stop playback and wait until it has stopped (up to 3 s) */
+static void stop_and_wait_keep(bool keep_ui)
+{
+    V.keep_ui = keep_ui && V.running;
+    V.stop = true;
+    for (int i = 0; i < 150 && V.running; i++) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+static void stop_and_wait(void)
+{
+    stop_and_wait_keep(false);
+}
+
+/** Read the DVD's title list if this disc's isn't loaded yet */
+static esp_err_t dvd_ensure(void)
+{
+    if (V.disc && V.disc_gen && V.disc_gen == disc_fs_generation()) {
+        return ESP_OK; /* current: no need for the file system (the reader holds it while playing) */
+    }
+    atapi_fs_handle_t fs = disc_fs_get();
+    if (!fs) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    esp_err_t err = ESP_OK;
+    if (!V.disc || V.disc_gen != disc_fs_generation()) {
+        if (!V.disc) {
+            V.disc = heap_caps_calloc(1, sizeof(*V.disc), MALLOC_CAP_SPIRAM);
+        }
+        err = V.disc ? dvd_open(fs, V.disc) : ESP_ERR_NO_MEM;
+        V.disc_gen = err == ESP_OK ? disc_fs_generation() : 0;
+    }
+    disc_fs_put();
+    return err;
+}
+
+static esp_err_t start_common(bool fast);
+
+/** Make @p title the loaded one (V.title) */
+static esp_err_t load_title(int title)
+{
+    ESP_RETURN_ON_ERROR(dvd_ensure(), TAG, "not a DVD");
+    if (!V.title) {
+        V.title = heap_caps_calloc(1, sizeof(*V.title), MALLOC_CAP_SPIRAM);
+        if (!V.title) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (V.title->title == title && V.title_gen == disc_fs_generation()) {
+        return ESP_OK;
+    }
+    atapi_fs_handle_t fs = disc_fs_get();
+    if (!fs) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    esp_err_t err = dvd_title_load(fs, V.disc, title, V.title);
+    V.title_gen = disc_fs_generation();
+    disc_fs_put();
+    if (err != ESP_OK) {
+        V.title->title = 0;
+    }
+    return err;
+}
+
+static esp_err_t start_title(int title, uint32_t ms, bool seamless)
+{
+    ESP_RETURN_ON_ERROR(load_title(title), TAG, "title %d", title);
+    if (ms >= V.title->duration_ms) {
+        ms = 0;
+    }
+    dvd_title_seek(V.title, ms, &V.start_cell, &V.start_lba);
+    V.start_ms = ms;
+    V.pos_ms = ms;
+    snprintf(V.path, sizeof(V.path), "title %d", title);
+    V.title_mode = true;
+    ESP_LOGI(TAG, "Title %d from %"PRIu32" ms: cell %d, LBA %"PRIu32"%s", title, ms, V.start_cell, V.start_lba,
+             seamless ? " (seamless)" : "");
+    V.seamless = seamless;
+    V.av_behind = false;
+    V.nav_pending = false;
+    if (V.no_audio) {
+        dvd_audio_stop(false); /* test: video only */
+    } else if (V.title->n_audio && V.title->audio[0].coding == 0) {
+        dvd_audio_start(0x80); /* the first AC-3 stream */
+    } else if (V.title->n_audio) {
+        ESP_LOGW(TAG, "Audio coding %u not supported yet", V.title->audio[0].coding);
+    }
+    return start_common(false);
+}
+
+/* Start/stop paths run from the web server and the UI command task: one at a time */
+static SemaphoreHandle_t s_ctl;
+
+static void ctl_lock(void)
+{
+    if (!s_ctl) {
+        static StaticSemaphore_t buf;
+        s_ctl = xSemaphoreCreateRecursiveMutexStatic(&buf); /* first use is before any concurrency (UI build) */
+    }
+    xSemaphoreTakeRecursive(s_ctl, portMAX_DELAY);
+}
+
+static void ctl_unlock(void)
+{
+    xSemaphoreGiveRecursive(s_ctl);
+}
+
+/** Playing a title already: a new position continues on the video screen, with the last picture up */
+static bool playing_title(void)
+{
+    return V.running && V.title_mode;
+}
+
+static esp_err_t play_title_locked(int title, uint32_t ms);
+
+esp_err_t video_play_title(int title, uint32_t ms)
+{
+    ctl_lock();
+    esp_err_t err = play_title_locked(title, ms);
+    ctl_unlock();
+    return err;
+}
+
+static esp_err_t play_title_locked(int title, uint32_t ms)
+{
+    bool seamless = playing_title();
+    stop_and_wait_keep(seamless);
+    esp_err_t err = start_title(title, ms, seamless);
+    if (err != ESP_OK) {
+        leave_ui();
+    }
+    return err;
+}
+
+/* ---- commands from the UI: executed in order by a task (starting / seeking takes a while) ---- */
+
+typedef struct {
+    video_cmd_t cmd;
+    int a;
+    uint32_t b;
+} vcmd_t;
+
+static QueueHandle_t s_cmd_q;
+
+static void cmd_task(void *arg)
+{
+    vcmd_t c;
+    for (;;) {
+        xQueueReceive(s_cmd_q, &c, portMAX_DELAY);
+        esp_err_t err = ESP_OK;
+        switch (c.cmd) {
+        case VCMD_PLAY_TITLE:
+            err = video_play_title(c.a, c.b);
+            break;
+        case VCMD_PLAY_CHAPTER:
+            err = video_play_chapter(c.a, c.b);
+            break;
+        case VCMD_SEEK:
+            if (V.title_mode && V.title) {
+                err = video_play_title(V.title->title, c.b);
+            }
+            break;
+        case VCMD_STOP:
+            ctl_lock();
+            stop_and_wait();
+            ctl_unlock();
+            break;
+        default:
+            break;
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Command %d: %s", c.cmd, esp_err_to_name(err));
+        }
+    }
+}
+
+esp_err_t video_cmd(video_cmd_t cmd, int a, uint32_t b)
+{
+    if (cmd == VCMD_PAUSE) {
+        V.paused = V.running && !V.paused;
+        dvd_audio_pause(V.paused);
+        return ESP_OK;
+    }
+    if (!s_cmd_q) {
+        s_cmd_q = xQueueCreate(4, sizeof(vcmd_t));
+        if (!s_cmd_q || xTaskCreatePinnedToCore(cmd_task, "vcmd", 4096, NULL, 4, NULL, 0) != pdPASS) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    vcmd_t c = {.cmd = cmd, .a = a, .b = b};
+    return xQueueSend(s_cmd_q, &c, 0) == pdTRUE ? ESP_OK : ESP_ERR_TIMEOUT;
+}
+
+void video_get_state(video_state_t *st)
+{
+    memset(st, 0, sizeof(*st));
+    st->active = V.running && V.title_mode && V.title;
+    st->paused = V.paused;
+    st->showing = V.showing;
+    if (st->active) {
+        st->title = V.title->title;
+        st->chapters = V.title->n_chapters;
+        st->pos_ms = V.pos_ms;
+        st->chapter = dvd_chapter_at(V.title, V.pos_ms);
+        st->duration_ms = V.title->duration_ms;
+    }
+}
+
+uint32_t video_chapter_start(int chapter)
+{
+    return V.title ? dvd_chapter_start(V.title, chapter) : 0;
+}
+
+void video_overlay_setup(const uint16_t *buf, int y, int h)
+{
+    V.ov_buf = buf;
+    V.ov_y = y;
+    V.ov_h = h;
+}
+
+void video_overlay_show(bool on)
+{
+    if (V.ov_visible != on) {
+        V.ov_visible = on;
+        V.ov_gen++;
+    }
+}
+
+void video_overlay_changed(void)
+{
+    V.ov_gen++;
+}
+
+void video_disc_mounted(void)
+{
+    atapi_fs_handle_t fs = disc_fs_get();
+    if (!fs) {
+        return;
+    }
+    atapi_fs_stat_t st;
+    bool dvd = atapi_fs_stat(fs, "/VIDEO_TS/VIDEO_TS.IFO", &st) == ESP_OK;
+    disc_fs_put();
+    if (dvd) {
+        dvd_ensure();
+    }
+}
+
+const dvd_disc_t *video_dvd(void)
+{
+    return (V.disc && V.disc_gen && V.disc_gen == disc_fs_generation() && disc_fs_mounted()) ? V.disc : NULL;
+}
+
+void video_stop_wait(void)
+{
+    ctl_lock();
+    if (V.running) {
+        stop_and_wait();
+    }
+    ctl_unlock();
+}
+
+static esp_err_t play_chapter_locked(int title, int chapter);
+
+esp_err_t video_play_chapter(int title, int chapter)
+{
+    ctl_lock();
+    esp_err_t err = play_chapter_locked(title, chapter);
+    ctl_unlock();
+    return err;
+}
+
+static esp_err_t play_chapter_locked(int title, int chapter)
+{
+    bool seamless = playing_title();
+    stop_and_wait_keep(seamless); /* the reader holds the file system: loading a title needs it */
+    esp_err_t err = load_title(title);
+    if (err == ESP_OK) {
+        err = start_title(title, dvd_chapter_start(V.title, chapter), seamless);
+    }
+    if (err != ESP_OK) {
+        leave_ui();
+    }
+    return err;
+}
+
+/** JSON: the disc's titles */
+static esp_err_t dvd_json(httpd_req_t *req)
+{
+    esp_err_t err = dvd_ensure();
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No DVD");
+    }
+    httpd_resp_set_type(req, "application/json");
+    char line[160];
+    snprintf(line, sizeof(line), "{\"label\":\"%s\",\"titles\":[", V.disc->label);
+    httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
+    for (int i = 0; i < V.disc->n_titles; i++) {
+        const dvd_title_info_t *t = &V.disc->titles[i];
+        snprintf(line, sizeof(line), "%s{\"n\":%d,\"vts\":%u,\"duration_ms\":%"PRIu32",\"chapters\":%u,\"angles\":%u}",
+                 i ? "," : "", i + 1, t->vts, t->duration_ms, t->chapters, t->angles);
+        httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
+    }
+    httpd_resp_send_chunk(req, "]}\n", HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_send_chunk(req, NULL, 0);
+}
+
+esp_err_t dvd_handler(httpd_req_t *req)
+{
+    return dvd_json(req);
+}
+
 esp_err_t video_start(const char *path, bool fast)
+{
+    ctl_lock();
+    stop_and_wait();
+    V.title_mode = false;
+    V.seamless = false;
+    strlcpy(V.path, path, sizeof(V.path));
+    esp_err_t err = start_common(fast);
+    ctl_unlock();
+    return err;
+}
+
+static esp_err_t start_common(bool fast)
 {
     if (V.running) {
         return ESP_ERR_INVALID_STATE;
@@ -703,7 +1400,6 @@ esp_err_t video_start(const char *path, bool fast)
     for (int i = 0; i < V.pool_n; i++) {
         V.frames[i].refs = 0;
     }
-    strlcpy(V.path, path, sizeof(V.path));
     V.fast = fast;
     V.stop = false;
     V.error[0] = '\0';
@@ -711,8 +1407,9 @@ esp_err_t video_start(const char *path, bool fast)
     memset(&V.last, 0, sizeof(V.last));
     V.lag = 0;
     V.showing = false;
+    V.paused = false;
     V.running = true;
-    ESP_LOGI(TAG, "Playing %s (%s)", path, fast ? "as fast as possible" : "real time");
+    ESP_LOGI(TAG, "Playing %s (%s)", V.path, fast ? "as fast as possible" : "real time");
     xTaskCreatePinnedToCore(control_task, "vctl", 4096, NULL, 5, NULL, 0);
     return ESP_OK;
 }
@@ -732,6 +1429,8 @@ int video_status_json(char *out, size_t cap)
     }
     V.last = s;
     V.t_last = now;
+    uint32_t a_frames, a_starved, a_dec_us, a_buf;
+    dvd_audio_stats(&a_frames, &a_starved, &a_dec_us, &a_buf);
     uint32_t rc = board_lcd_refresh_count();
     float refresh_meas = (rc - V.refresh_t0) * 1e6f / dt;
     V.refresh_t0 = rc;
@@ -740,12 +1439,19 @@ int video_status_json(char *out, size_t cap)
                     "{\"running\":%s,\"fast\":%s,\"path\":\"%s\",\"error\":\"%s\",\"w\":%u,\"h\":%u,\"aspect\":%d,"
                     "\"period_us\":%"PRIu32",\"decoded\":%"PRIu32",\"displayed\":%"PRIu32",\"late\":%"PRIu32","
                     "\"skipped\":%"PRIu32",\"resync\":%"PRIu32",\"queue\":%u,\"pool\":%d,\"preroll_ms\":%"PRIu32","
+                    "\"title\":%d,\"chapter\":%d,\"chapters\":%d,\"pos_ms\":%"PRIu32",\"duration_ms\":%"PRIu32","
+                    "\"audio\":%u,\"av_diff_ms\":%ld,\"av_hold\":%"PRIu32",\"av_advance\":%"PRIu32","
+                    "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
                     "\"I\":%"PRIu32",\"P\":%"PRIu32",\"B\":%"PRIu32",\"window\":{\"s\":%.1f,\"dec_fps\":%.1f,"
                     "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,"
                     "\"read_kBps\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
-                    V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms, s.n_type[1], s.n_type[2], s.n_type[3], dt / 1e6,
+                    V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
+                    V.title_mode ? V.title->title : 0, V.title_mode ? dvd_chapter_at(V.title, V.pos_ms) : 0,
+                    V.title_mode ? V.title->n_chapters : 0, V.pos_ms, V.title_mode ? V.title->duration_ms : 0,
+                    dvd_audio_substream(), (long)V.av_diff_ms, s.av_hold, s.av_advance,
+                    a_frames, a_starved, a_dec_us, a_buf, s.n_type[1], s.n_type[2], s.n_type[3], dt / 1e6,
                     dec * 1e6 / dt, disp * 1e6 / dt, (s.us_decode - l.us_decode) * 100.0 / dt,
                     (s.us_demux - l.us_demux) * 100.0 / dt,
                     disp ? (s.us_repack - l.us_repack) / 1000.0 / disp : 0.0,
@@ -865,6 +1571,19 @@ esp_err_t video_handler(httpd_req_t *req)
     httpd_query_key_value(q, "stop", stop, sizeof(stop));
     httpd_query_key_value(q, "nodisp", nodisp, sizeof(nodisp)); /* test: decode only, no repack/PPA/flip */
     httpd_query_key_value(q, "skip", skip, sizeof(skip));       /* 0: don't skip B pictures when behind */
+    char tnum[8] = "", chap[8] = "", tsec[12] = "0", aud[4] = "1", conv[4] = "";
+    httpd_query_key_value(q, "audio", aud, sizeof(aud));
+    V.no_audio = aud[0] == '0';
+    if (httpd_query_key_value(q, "conv", conv, sizeof(conv)) == ESP_OK) {
+        bool rp = conv[0] == '1';
+        if (rp && !V.packed) {
+            V.packed = heap_caps_aligned_alloc(128, MAX_W * MAX_H * 3 / 2, MALLOC_CAP_SPIRAM);
+        }
+        V.repack_mode = rp && V.packed;
+        ESP_LOGI(TAG, "Conversion %s", V.repack_mode ? "on the display core (repack)" : "in the decoder");
+    }
+    httpd_query_key_value(q, "chapter", chap, sizeof(chap));
+    httpd_query_key_value(q, "t", tsec, sizeof(tsec));
     if (httpd_query_key_value(q, "membench", mb, sizeof(mb)) == ESP_OK) {
         /* PSRAM memcpy throughput (CPU, through the cache), 1 MB x 16 */
         const size_t n = 1 << 20;
@@ -912,6 +1631,14 @@ esp_err_t video_handler(httpd_req_t *req)
     }
     if (stop[0] == '1') {
         video_stop();
+    } else if (httpd_query_key_value(q, "title", tnum, sizeof(tnum)) == ESP_OK) {
+        V.nodisp = false;
+        V.skip_b = skip[0] != '0';
+        int title = atoi(tnum);
+        esp_err_t err = chap[0] ? video_play_chapter(title, atoi(chap)) : video_play_title(title, atoi(tsec) * 1000);
+        if (err != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+        }
     } else if (path[0]) {
         V.nodisp = nodisp[0] == '1';
         V.skip_b = skip[0] != '0';
@@ -920,7 +1647,7 @@ esp_err_t video_handler(httpd_req_t *req)
             return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
         }
     }
-    char out[900];
+    char out[1200];
     video_status_json(out, sizeof(out));
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, out);

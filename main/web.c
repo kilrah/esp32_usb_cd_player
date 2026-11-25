@@ -586,6 +586,7 @@ esp_err_t web_register(httpd_handle_t server)
         {.uri = "/api/cd/get", .method = HTTP_GET, .handler = disc_fs_get_handler},
 #if CONFIG_IDF_TARGET_ESP32P4
         {.uri = "/api/video", .method = HTTP_GET, .handler = video_handler},
+        {.uri = "/api/dvd", .method = HTTP_GET, .handler = dvd_handler},
 #endif
     };
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, not_found_handler);

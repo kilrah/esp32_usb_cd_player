@@ -27,7 +27,7 @@
 
 /** Number of URI handlers web_register() adds */
 #if CONFIG_IDF_TARGET_ESP32P4
-#define WEB_URI_HANDLERS 16 /* + /api/video (DVD video experiment) */
+#define WEB_URI_HANDLERS 17 /* + /api/video, /api/dvd (DVD video experiment) */
 #else
 #define WEB_URI_HANDLERS 15
 #endif

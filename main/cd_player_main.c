@@ -44,6 +44,9 @@
 #include "meta.h"
 #include "auth.h"
 #include "disc_fs.h"
+#if HAVE_DVD_VIDEO
+#include "video.h"
+#endif
 
 static const char *TAG = "cd";
 
@@ -395,6 +398,9 @@ static bool load_disc(atapi_host_device_handle_t dev)
     }
     if (has_data) {
         disc_fs_mount(dev); /* data disc, or the data session of an Enhanced CD */
+#if HAVE_DVD_VIDEO
+        video_disc_mounted(); /* DVD-Video: reads the title list */
+#endif
     }
     if (!has_audio) {
         /* Data-only disc: nothing to play, no metadata lookup. The player stays without a disc (so the UI shows
@@ -438,6 +444,9 @@ static void unload(void)
 {
     player_unload_disc();
     meta_disc_unloaded();
+#if HAVE_DVD_VIDEO
+    video_stop_wait(); /* the video reader holds the file system */
+#endif
     disc_fs_unmount();
     D.disc_loaded = false;
 }

@@ -24,6 +24,10 @@
 #include "ui.h"
 #include "ui_priv.h"
 
+#if HAVE_DVD_VIDEO
+#include "ui_dvd.h"
+#endif
+
 static const char *TAG = "ui";
 
 /* Backlight settings: NVS namespace "display", key "backlight" (blob, versioned) */
@@ -301,6 +305,9 @@ static void update_backlight(const player_status_t *st)
     ui_backlight_cfg_t c;
     ui_get_backlight(&c);
     bool playing = st->state == PLAYER_PLAYING;
+#if HAVE_DVD_VIDEO
+    playing = playing || ui_dvd_playing();
+#endif
     int64_t quiet = now - last_activity; /* seconds without activity */
     bool dim = c.mode == UI_DIM_ALWAYS || (c.mode == UI_DIM_IDLE && !playing);
     int level = c.on_level;
@@ -345,6 +352,9 @@ static void update_cb(lv_timer_t *t)
     player_get_status(&st);
     update_backlight(&st);
     ui_layout_update(&st);
+#if HAVE_DVD_VIDEO
+    ui_dvd_update();
+#endif
     ui_menu_update();
 }
 
@@ -365,6 +375,9 @@ static void build_screen(void)
     s_cover_dsc.data = (const uint8_t *)s_cover_px;
 
     ui_layout_build(scr);
+#if HAVE_DVD_VIDEO
+    ui_dvd_build(scr); /* over the layout, under the menu */
+#endif
     ui_menu_build(scr); /* on top of the layout */
     lv_timer_create(update_cb, 200, NULL);
 }
