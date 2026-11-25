@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include "esp_err.h"
 #include "esp_http_server.h"
 #include "usb/atapi_host.h"
@@ -22,6 +23,15 @@ void disc_fs_unmount(void);
 /** The mounted file system, NULL if none. Unless NULL, keeps it mounted until disc_fs_put() */
 atapi_fs_handle_t disc_fs_get(void);
 void disc_fs_put(void);
+
+/** The drive of the mounted file system (valid while disc_fs_get() holds it) */
+atapi_host_device_handle_t disc_fs_device(void);
+
+/** Incremented at every mount: tells whether data read from the disc is still current */
+uint32_t disc_fs_generation(void);
+
+/** A file system is mounted */
+bool disc_fs_mounted(void);
 
 /** GET /api/cd/ls?path=/DIR[&vfs=1]: directory listing as JSON (vfs=1: through opendir/stat instead of the API) */
 esp_err_t disc_fs_ls_handler(httpd_req_t *req);

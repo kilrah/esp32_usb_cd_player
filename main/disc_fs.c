@@ -27,6 +27,8 @@ static const char *TAG = "disc_fs";
 
 static SemaphoreHandle_t s_lock;
 static atapi_fs_handle_t s_fs;
+static atapi_host_device_handle_t s_dev;
+static uint32_t s_generation;
 
 static void lock(void)
 {
@@ -78,6 +80,8 @@ void disc_fs_mount(atapi_host_device_handle_t dev)
     ESP_LOGI(TAG, "Mounted at " DISC_FS_BASE " in %"PRId64" ms", (esp_timer_get_time() - t0) / 1000);
     lock();
     s_fs = fs;
+    s_dev = dev;
+    s_generation++;
     unlock();
 }
 
@@ -92,6 +96,21 @@ void disc_fs_unmount(void)
         s_fs = NULL;
     }
     unlock();
+}
+
+atapi_host_device_handle_t disc_fs_device(void)
+{
+    return s_dev;
+}
+
+uint32_t disc_fs_generation(void)
+{
+    return s_generation;
+}
+
+bool disc_fs_mounted(void)
+{
+    return s_fs != NULL;
 }
 
 atapi_fs_handle_t disc_fs_get(void)

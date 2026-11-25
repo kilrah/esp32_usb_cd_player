@@ -8,7 +8,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "audio_out.h"
+#include <inttypes.h>
 #include "esp_check.h"
+#include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "driver/i2s_std.h"
 #include "driver/pulse_cnt.h"
@@ -52,6 +54,23 @@ esp_err_t audio_out_init(void)
         ESP_LOGE(TAG, "Audio codec init failed: %s", esp_err_to_name(err));
     }
     return ESP_OK;
+}
+
+esp_err_t audio_out_set_rate(uint32_t hz)
+{
+    static uint32_t s_rate = AUDIO_SAMPLE_RATE;
+    if (hz == s_rate) {
+        return ESP_OK;
+    }
+    const i2s_std_clk_config_t clk = I2S_STD_CLK_DEFAULT_CONFIG(hz); /* MCLK = 256 fs */
+    ESP_RETURN_ON_ERROR(i2s_channel_disable(s_tx), TAG, "disable");
+    esp_err_t err = i2s_channel_reconfig_std_clock(s_tx, &clk);
+    i2s_channel_enable(s_tx);
+    if (err == ESP_OK) {
+        s_rate = hz;
+        ESP_LOGI(TAG, "Sample rate %"PRIu32" Hz", hz);
+    }
+    return err;
 }
 
 #if BOARD_AUDIO_MONO

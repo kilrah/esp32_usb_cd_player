@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stddef.h>
+#include <stdint.h>
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 
@@ -17,6 +18,9 @@ esp_err_t audio_out_init(void);
 
 /** Blocking write of interleaved 16-bit LE stereo samples */
 esp_err_t audio_out_write(const void *data, size_t len, TickType_t timeout);
+
+/** Change the sample rate (44100 for CDs, 48000 for DVD-Video) */
+esp_err_t audio_out_set_rate(uint32_t hz);
 
 /**
  * Diagnostics: count rising edges on the I2S output pins (via PCNT, without disturbing the
