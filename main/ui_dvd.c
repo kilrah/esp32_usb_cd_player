@@ -38,6 +38,7 @@ static struct {
     char label_shown[64];
     /* playback */
     lv_obj_t *main_scr, *video_scr, *bar, *bar_info, *pos, *dur, *seek, *btn_play, *vol;
+    lv_obj_t *catcher; /* over the bar while it's hidden: its controls take no touches then */
     bool vol_dragging;
     uint16_t *ov;
     lv_display_flush_cb_t panel_flush;
@@ -66,6 +67,11 @@ static void bar_show(bool on)
     U.bar_shown = on;
     U.hide_at = esp_timer_get_time() / 1000 + HIDE_MS;
     video_overlay_show(on);
+    if (on) {
+        lv_obj_add_flag(U.catcher, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_remove_flag(U.catcher, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void bar_touched(void)
@@ -92,6 +98,12 @@ static void screen_click_cb(lv_event_t *e)
     if (lv_event_get_target(e) == U.video_scr) {
         bar_show(!U.bar_shown);
     }
+}
+
+/* A tap on the hidden bar only shows it */
+static void catcher_cb(lv_event_t *e)
+{
+    bar_show(true);
 }
 
 static void btn_cb(lv_event_t *e)
@@ -244,6 +256,14 @@ static void build_video_screen(void)
     lv_obj_set_style_bg_color(U.vol, lv_color_white(), LV_PART_KNOB);
     lv_obj_set_ext_click_area(U.vol, 24);
     lv_obj_add_event_cb(U.vol, vol_cb, LV_EVENT_ALL, NULL);
+
+    /* transparent, created last: on top of the bar */
+    U.catcher = lv_obj_create(U.video_scr);
+    lv_obj_remove_style_all(U.catcher);
+    lv_obj_set_pos(U.catcher, 0, BAR_Y);
+    lv_obj_set_size(U.catcher, SCR_W, BAR_H);
+    lv_obj_add_flag(U.catcher, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(U.catcher, catcher_cb, LV_EVENT_CLICKED, NULL);
 }
 
 /* Video tasks: start / end of playback */
@@ -270,8 +290,7 @@ static void leave_video(void)
         return;
     }
     lv_display_t *disp = lv_display_get_default();
-    video_overlay_show(false);
-    U.bar_shown = false;
+    bar_show(false);
     U.in_video = false;
     lv_display_set_flush_cb(disp, U.panel_flush);
     lv_screen_load(U.main_scr);
