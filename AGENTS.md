@@ -120,6 +120,15 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
   warning is harmless (git source at the repo root). To change the driver: clone the repo, temporarily replace the
   `git:`/`version:` lines with `override_path: <path to the clone>`, test here, commit and tag a new version there
   (and update its CHANGELOG), then point `version:` at the new tag. Never commit the `override_path`.
+  Refreshing the lock files after the tag is pushed: the component manager keeps the locked commit of a git
+  dependency even when the manifest asks for a new tag (only `manifest_hash` changes, and the old
+  `managed_components` copy is reused: the build then fails on missing driver files), and
+  `idf.py update-dependencies` deleted `dependencies.lock` instead of refreshing it. What works: remove the
+  `kilrah/esp_usb_host_atapi:` entry from `dependencies.lock`, `dependencies.lock.esp32p4` and
+  `dependencies.lock.esp32s31`, delete `managed_components/kilrah__esp_usb_host_atapi`, then build each preset
+  (`default`, `p4`, `s31`; `p4v3` shares the esp32p4 lock): only the driver is fetched again, the other locked
+  versions stay. Check that the lock diff only changes the driver's `component_hash` and `version` (commit hash)
+  and `manifest_hash`.
 - **Data discs:** driver 0.2+ reads ISO 9660 / UDF (`usb/atapi_fs.h`); `main/disc_fs.c` mounts it at `/cd` when a
   disc with a data track is loaded and serves `api/cd/ls` / `api/cd/get` (listing, download, read speed). The
   reference data disc was a CD-R with photos (796 files, all SHA-256 identical); a DVD-Video disc mounts as UDF.
