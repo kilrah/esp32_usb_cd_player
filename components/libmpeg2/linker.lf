@@ -1,0 +1,4 @@
+[mapping:libmpeg2]
+archive: liblibmpeg2.a
+entries:
+    * (noflash)

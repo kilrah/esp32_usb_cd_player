@@ -3,9 +3,14 @@
 # A board without a display (BOARD_HAS_DISPLAY 0 in its board.h) builds without the UI and LVGL.
 set(console_req "")
 set(has_display ON)
+set(video_srcs "")
+set(video_reqs "")
 if(IDF_TARGET STREQUAL "esp32p4")
     set(board jc1060p470_v2)
     set(console_req esp_driver_usb_serial_jtag)
+    # DVD video experiment (dvd branch): links libmpeg2, which is GPL (see components/libmpeg2/README.md)
+    set(video_srcs "video.c" "pie_probe.c" "pie_probe.S")
+    set(video_reqs libmpeg2 esp_driver_ppa esp_lcd esp_mm)
 elseif(IDF_TARGET STREQUAL "esp32s31")
     set(board s31_coreboard)
     set(has_display OFF)
@@ -23,11 +28,11 @@ if(has_display)
 endif()
 
 idf_component_register(SRCS "disc_fs.c" "cd_player_main.c" "player.c" "audio_out.c" "net.c" "ota.c" "storage.c" "web.c" "meta.c" "meta_io.c" "discid.c" "captive_dns.c" "auth.c" "disc_fs.c"
-                            ${ui_srcs}
+                            ${ui_srcs} ${video_srcs}
                     INCLUDE_DIRS ""
                     EMBED_TXTFILES "web/index.html"
                     PRIV_REQUIRES esp_usb_host_atapi ${board} esp_driver_i2s esp_driver_uart esp_driver_gpio esp_driver_pcnt esp_timer nvs_flash
-                                  ${console_req} ${ui_reqs}
+                                  ${console_req} ${ui_reqs} ${video_reqs}
                                   esp_wifi esp_netif esp_event esp_http_server app_update esp_app_format esp_partition esp_http_client mbedtls
                     )
 
@@ -37,3 +42,6 @@ if(fonts)
     set_source_files_properties(${fonts} PROPERTIES COMPILE_DEFINITIONS LV_LVGL_H_INCLUDE_SIMPLE)
 endif()
 
+if(video_srcs)
+    set_source_files_properties(video.c PROPERTIES COMPILE_OPTIONS "-O2")
+endif()

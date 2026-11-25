@@ -21,10 +21,15 @@
 
 #pragma once
 
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include "esp_http_server.h"
 
 /** Number of URI handlers web_register() adds */
+#if CONFIG_IDF_TARGET_ESP32P4
+#define WEB_URI_HANDLERS 16 /* + /api/video (DVD video experiment) */
+#else
 #define WEB_URI_HANDLERS 15
+#endif
 
 esp_err_t web_register(httpd_handle_t server);
