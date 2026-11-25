@@ -81,3 +81,5 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+sdkconfig.p4v3
+sdkconfig.p4v3.old

@@ -20,6 +20,16 @@
             }
         },
         {
+            "name": "p4v3",
+            "displayName": "Guition JC1060P470-V2 with ESP32-P4 rev v3 (400 MHz)",
+            "binaryDir": "build_p4v3",
+            "cacheVariables": {
+                "IDF_TARGET": "esp32p4",
+                "SDKCONFIG": "${sourceDir}/sdkconfig.p4v3",
+                "SDKCONFIG_DEFAULTS": "${sourceDir}/sdkconfig.defaults;${sourceDir}/sdkconfig.defaults.p4v3"
+            }
+        },
+        {
             "name": "s31",
             "displayName": "ESP32-S31-Function-CoreBoard-1 (ESP32-S31, no display)",
             "binaryDir": "build_s31",

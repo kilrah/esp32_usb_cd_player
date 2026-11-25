@@ -35,6 +35,7 @@
 #include "meta.h"
 #include "meta_io.h"
 #include "web.h"
+#include "disc_fs.h"
 
 static const char *TAG = "web";
 
@@ -578,6 +579,8 @@ esp_err_t web_register(httpd_handle_t server)
         {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = scan_handler},
         {.uri = "/api/meta/export", .method = HTTP_GET, .handler = meta_export_handler},
         {.uri = "/api/meta/import", .method = HTTP_POST, .handler = meta_import_handler},
+        {.uri = "/api/cd/ls", .method = HTTP_GET, .handler = disc_fs_ls_handler},
+        {.uri = "/api/cd/get", .method = HTTP_GET, .handler = disc_fs_get_handler},
     };
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, not_found_handler);
     for (size_t i = 0; i < WEB_URI_HANDLERS; i++) {

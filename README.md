@@ -101,7 +101,8 @@ port (+ touch), backlight (0-16), I2S pins and an audio codec hook. A board with
 | Preset | Target | Board | Build dir / sdkconfig | Screen layout |
 |---|---|---|---|---|
 | `default` | esp32s3 | LilyGO T-Display S3 ([components/tdisplay_s3](components/tdisplay_s3)) | `build/`, `sdkconfig` | small (320x170) |
-| `p4` | esp32p4 | Guition JC1060P470-V2 ([components/jc1060p470_v2](components/jc1060p470_v2)) | `build_p4/`, `sdkconfig.p4` | large (1024x600, touch) |
+| `p4` | esp32p4 | Guition JC1060P470-V2 ([components/jc1060p470_v2](components/jc1060p470_v2)), ESP32-P4 rev 1.x | `build_p4/`, `sdkconfig.p4` | large (1024x600, touch) |
+| `p4v3` | esp32p4 | the same board with an ESP32-P4 rev 3.x (400 MHz; `sdkconfig.defaults.p4v3` on top) | `build_p4v3/`, `sdkconfig.p4v3` | large (1024x600, touch) |
 | `s31` | esp32s31 | ESP32-S31-Function-CoreBoard-1 ([components/s31_coreboard](components/s31_coreboard)) | `build_s31/`, `sdkconfig.s31` | none |
 
 The screen layout is chosen by the display size, not the board ([main/ui_layout.h](main/ui_layout.h)): a new board
@@ -140,6 +141,23 @@ The first flash needs the cable:
 idf.py --preset p4 build
 idf.py --preset p4 -p COM13 flash monitor
 ```
+
+**Rev 3.x boards** (same board, production ESP32-P4, e.g. v3.2): build with `--preset p4v3`. It selects chip
+revision >= v3.0 and 400 MHz instead of 360 MHz; binaries for rev < v3 and rev >= v3 don't run on each other. The rev
+3 bootloader is larger and only fits below the partition table (0x8000) with its log level at warning
+(`CONFIG_BOOTLOADER_LOG_LEVEL_WARN`). Measured with MPEG-2 decoding: the CPU part is ~15 % faster, and the PPA is
+twice as fast. One PIE difference was found: `esp.vsl.32` returns -1 for negative lanes on rev 3.2 (rev 1.x shifts
+them), so PIE code must be tested on both.
+
+**Cache:** 256 KB of L2 cache with 128-byte lines (`sdkconfig.defaults.esp32p4`): PSRAM throughput through the
+cache 53 -> 78 MB/s (memcpy), MPEG-2 decoding 32 -> 39 fps; 512 KB added nothing. It takes 128 KB more internal RAM
+than the default.
+
+**Display timing:** the DPI clock is PLL_F240M divided by an integer (52 MHz requested -> 48 MHz); the IDF HAL keeps
+the requested refresh rate by shortening the line, so the panel refreshes at 60.9 Hz. `board_lcd_set_refresh()`
+changes the refresh rate at run time with the vertical front porch only (e.g. 50 Hz for PAL video, 59.94 for NTSC),
+`board_lcd_refresh_count()` / `board_lcd_refresh_notify()` give the frame timing, and the panel has 3 frame buffers
+(LVGL copies into the shown one; full-screen content can be drawn into a hidden one and flipped tear-free).
 
 The C6 must run ESP-Hosted slave firmware compatible with the `esp_hosted` 3.x host. If Wi-Fi doesn't come up,
 check the boot log for the hosted transport/version messages.
@@ -300,6 +318,7 @@ Dependencies (managed components): `espressif/usb` (USB Host library, external s
 | File | Role |
 |---|---|
 | [main/cd_player_main.c](main/cd_player_main.c) | Drive connect/disconnect, disc polling every 1 s (GESN media events, or TEST UNIT READY), tray lock + eject button, TOC/CD-TEXT loading, eject/load, serial commands |
+| [main/disc_fs.c](main/disc_fs.c) | Mounts the file system of discs with a data track (ISO 9660 / UDF, driver 0.2+) at `/cd` through the VFS when the disc is loaded, logs the root directory, and serves `/api/cd/ls` and `/api/cd/get` |
 | [main/player.c](main/player.c) | Playback engine: a reader task fills 12 × 16-sector chunks (~2.5 s, 450 KB, `NUM_CHUNKS`) in PSRAM; a writer task streams them to I2S in 2-sector slices, applies the volume and tracks the position and the buffered sector count. A generation counter drops stale chunks on seek/stop/unload. Plays continuously across tracks, skips data tracks, stops at the lead-out. Reads are retried 3×; slow (>500 ms) and failed reads are logged |
 | [main/player.h](main/player.h) | Player API, status snapshot, volume cap (persisted in NVS by `player.c`) (`PLAYER_VOLUME_MAX`, `PLAYER_VOLUME_STEP`, `player_volume_display()`) |
 | [main/audio_out.c](main/audio_out.c) | I2S0 master, 44.1 kHz, 16-bit stereo, Philips format, MCLK = 256·fs. DMA auto-clear outputs silence on pause or underrun. Pin check and test-tone diagnostics |
@@ -411,6 +430,8 @@ The JSON API can also be used by scripts:
 | `GET /api/meta/export` | Album info cache as a tar archive (see Album info) |
 | `POST /api/meta/import` | Body: a tar archive (raw, e.g. `curl --data-binary @cdplayer-meta.tar`). Returns `{"imported", "unchanged", "skipped", "failed", "error"}`; HTTP 400 if it isn't a valid tar or is cut off (files before that point are kept) |
 | `GET /api/tracks` | `[{"n", "audio", "len", "title", "performer"}, ...]` |
+| `GET /api/cd/ls?path=/DIR[&vfs=1]` | Data discs (ISO 9660 / UDF, see [main/disc_fs.c](main/disc_fs.c)): directory listing `{"fs", "label", "session", "entries": [{"name", "dir", "size", "mtime"}], "ms"}`; `vfs=1` lists through `opendir`/`stat` instead of the driver API. 404 if the disc has no file system |
+| `GET /api/cd/get?path=/FILE[&discard=1&bs=65536&max=<bytes>]` | Download a file from the disc (through the VFS), or with `discard=1` read it with the driver API and return the speed and the disc address (`{"size", "read", "ms", "kBps", "lba", "contiguous"}`) |
 | `POST /api/cmd?c=<cmd>[&v=<n>]` | `play` (play/pause toggle), `stop`, `next`, `prev`, `skip&v=±s`, `seek&v=<s into track>`, `track&v=<n>`, `volume&v=<0-100>`, `eject`, `autoplay&v=0/1`, `meta` (look up album info again), `meta_forget` (delete the cache entry of the current disc), `meta_forget_all` (delete every stored cache entry), `setup_ap&v=1/0`, `speed&v=<kB/s>&m=<1-3>` (test, see above). Returns the status |
 | `POST /api/wifi` | URL-encoded form `ssid=..&pass=..` (empty SSID clears) |
 | `POST /api/hostname` | URL-encoded form `name=..`: DHCP / mDNS hostname, up to 32 letters, digits and `-` (not first or last), stored in lower case; empty = default. mDNS takes it at once, DHCP at the next lease. HTTP 400 if invalid |

@@ -1,0 +1,9 @@
+# Guition JC1060P470-V2 with an ESP32-P4 rev v3.x (production silicon): 400 MHz CPU.
+# Used on top of sdkconfig.defaults + sdkconfig.defaults.esp32p4 by the p4v3 preset. Binaries for rev < v3 and
+# rev >= v3 are not interchangeable.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_ESP32P4_REV_MIN_300=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_400=y
+# The rev v3 bootloader is larger (0x6240 bytes at log level info): it must fit below the partition table at 0x8000
+# (and nvs at 0x9000 must not move), so it only logs warnings.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y

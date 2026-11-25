@@ -7,6 +7,8 @@
  */
 
 #include "board.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
@@ -23,7 +25,10 @@
 #include "es8311_codec.h"
 #include "esp_attr.h"
 #include "esp_eth.h"
+#include "hal/mipi_dsi_brg_ll.h"
+#include "hal/mipi_dsi_host_ll.h"
 #include <inttypes.h>
+#include <math.h>
 #include "src/display/lv_display_private.h" /* flush_done_cb() */
 
 static const char *TAG = "jc1060p470_v2";
@@ -185,6 +190,69 @@ static IRAM_ATTR bool flush_done_cb(esp_lcd_panel_handle_t panel, esp_lcd_dpi_pa
     return false;
 }
 
+static esp_lcd_panel_handle_t s_panel;
+static volatile uint32_t s_refresh_count;
+static TaskHandle_t s_refresh_task;
+
+/* Panel timing (vendor). The DPI clock is PLL_F240M divided by an integer: 52 MHz requested -> 240/5 = 48 MHz.
+ * The IDF HAL keeps the requested refresh rate by shortening the bridge's line to 48/52 x 1344 = 1241 clocks
+ * (the host's horizontal timing is in lane byte clocks), so the vendor timing refreshes at
+ * 48e6 / (1241 x 635) = 60.9 Hz. The refresh rate is changed with the vertical front porch only (lines on both
+ * the host and the bridge side). */
+#define DPI_CLK_MHZ_REQ 52
+#define H_PW  24
+#define H_BP  136
+#define H_FP  160
+#define V_PW  2
+#define V_BP  21
+#define V_FP  12
+
+esp_lcd_panel_handle_t board_lcd_panel(void)
+{
+    return s_panel;
+}
+
+uint32_t board_lcd_refresh_count(void)
+{
+    return s_refresh_count;
+}
+
+void board_lcd_refresh_notify(TaskHandle_t task)
+{
+    s_refresh_task = task;
+}
+
+float board_lcd_set_refresh(float hz)
+{
+    const float div = roundf(240.0f / DPI_CLK_MHZ_REQ);
+    const float clk = 240e6f / div;
+    const uint32_t h_total_req = H_PW + H_BP + BOARD_LCD_H_RES + H_FP;
+    const uint32_t h_total = lroundf(clk / (DPI_CLK_MHZ_REQ * 1e6f) * h_total_req); /* as the HAL compensates it */
+    const uint32_t v_fixed = V_PW + V_BP + BOARD_LCD_V_RES;
+    uint32_t v_total = hz > 0 ? lroundf(clk / (h_total * hz)) : v_fixed + V_FP; /* 0: vendor timing */
+    if (v_total < v_fixed + V_FP) {
+        v_total = v_fixed + V_FP; /* faster than the vendor timing isn't possible this way */
+    }
+    uint32_t vfp = v_total - v_fixed;
+    mipi_dsi_host_ll_dpi_set_vertical_timing(&MIPI_DSI_HOST, V_PW, V_BP, BOARD_LCD_V_RES, vfp);
+    mipi_dsi_brg_ll_set_vertical_timing(&MIPI_DSI_BRIDGE, V_PW, V_BP, BOARD_LCD_V_RES, vfp);
+    mipi_dsi_brg_ll_update_dpi_config(&MIPI_DSI_BRIDGE);
+    float real = clk / ((float)h_total * v_total);
+    ESP_LOGI(TAG, "Refresh %.2f Hz requested: vfp %"PRIu32" -> %.3f Hz", hz, vfp, real);
+    return real;
+}
+
+static IRAM_ATTR bool frame_done_cb(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *edata, void *ctx)
+{
+    s_refresh_count++;
+    BaseType_t woken = pdFALSE;
+    TaskHandle_t t = s_refresh_task;
+    if (t) {
+        vTaskNotifyGiveFromISR(t, &woken);
+    }
+    return woken == pdTRUE;
+}
+
 static esp_err_t touch_init(lv_display_t *disp)
 {
     i2c_master_bus_handle_t bus;
@@ -233,19 +301,20 @@ esp_err_t board_display_init(lv_display_t **disp)
 
     const esp_lcd_dpi_panel_config_t dpi_cfg = {
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = 52,
+        .dpi_clock_freq_mhz = DPI_CLK_MHZ_REQ,
         .virtual_channel = 0,
         .in_color_format = LCD_COLOR_FMT_RGB565,
-        .num_fbs = 1,
+        .num_fbs = 3, /* LVGL copies into the shown one; full-screen content can be drawn into a hidden one and
+                         * flipped tear-free (board_lcd_refresh_count / _notify for the timing) */
         .video_timing = {
             .h_size = BOARD_LCD_H_RES,
             .v_size = BOARD_LCD_V_RES,
-            .hsync_back_porch = 136,
-            .hsync_pulse_width = 24,
-            .hsync_front_porch = 160,
-            .vsync_back_porch = 21,
-            .vsync_pulse_width = 2,
-            .vsync_front_porch = 12,
+            .hsync_back_porch = H_BP,
+            .hsync_pulse_width = H_PW,
+            .hsync_front_porch = H_FP,
+            .vsync_back_porch = V_BP,
+            .vsync_pulse_width = V_PW,
+            .vsync_front_porch = V_FP,
         },
     };
     const jd9165_vendor_config_t vendor_cfg = {
@@ -265,6 +334,7 @@ esp_err_t board_display_init(lv_display_t **disp)
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_enable_dma2d(panel), TAG, "DMA2D");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "reset");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "init");
+    s_panel = panel;
 
     const lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = io,
@@ -283,7 +353,8 @@ esp_err_t board_display_init(lv_display_t **disp)
     lv_display_t *d = lvgl_port_add_disp_dsi(&disp_cfg, &dsi_cfg);
     esp_log_level_set("lcd.dsi", ESP_LOG_INFO);
     ESP_RETURN_ON_FALSE(d, ESP_FAIL, TAG, "lvgl add disp");
-    const esp_lcd_dpi_panel_event_callbacks_t cbs = {.on_color_trans_done = flush_done_cb};
+    const esp_lcd_dpi_panel_event_callbacks_t cbs = {.on_color_trans_done = flush_done_cb,
+                                                     .on_frame_buf_complete = frame_done_cb};
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(panel, &cbs, d), TAG, "DPI callbacks");
     if (disp) {
         *disp = d;

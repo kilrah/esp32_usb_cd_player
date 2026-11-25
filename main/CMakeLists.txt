@@ -22,7 +22,7 @@ if(has_display)
     set(ui_reqs esp_lvgl_port lvgl)
 endif()
 
-idf_component_register(SRCS "cd_player_main.c" "player.c" "audio_out.c" "net.c" "ota.c" "storage.c" "web.c" "meta.c" "meta_io.c" "discid.c" "captive_dns.c" "auth.c"
+idf_component_register(SRCS "disc_fs.c" "cd_player_main.c" "player.c" "audio_out.c" "net.c" "ota.c" "storage.c" "web.c" "meta.c" "meta_io.c" "discid.c" "captive_dns.c" "auth.c" "disc_fs.c"
                             ${ui_srcs}
                     INCLUDE_DIRS ""
                     EMBED_TXTFILES "web/index.html"
@@ -36,3 +36,4 @@ idf_component_register(SRCS "cd_player_main.c" "player.c" "audio_out.c" "net.c" 
 if(fonts)
     set_source_files_properties(${fonts} PROPERTIES COMPILE_DEFINITIONS LV_LVGL_H_INCLUDE_SIMPLE)
 endif()
+

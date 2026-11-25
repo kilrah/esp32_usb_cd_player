@@ -65,6 +65,21 @@
 /** Display, LVGL port and touch. Use lvgl_port_lock()/unlock() around LVGL calls. */
 esp_err_t board_display_init(lv_display_t **disp);
 
+#include "esp_lcd_types.h"
+/** The DPI panel (video test: drawing into its frame buffer directly) */
+esp_lcd_panel_handle_t board_lcd_panel(void);
+
+/** Panel refresh rate (porches adjusted at run time); returns the rate achieved */
+float board_lcd_set_refresh(float hz);
+
+/** Frames sent to the panel so far (refresh counter) */
+uint32_t board_lcd_refresh_count(void);
+
+/** Task to notify (xTaskNotifyGive) at every refresh, NULL for none */
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+void board_lcd_refresh_notify(TaskHandle_t task);
+
 /** Backlight 0 (off) .. BOARD_BRIGHTNESS_MAX */
 void board_set_brightness(int level);
 int board_get_brightness(void);

@@ -43,6 +43,7 @@
 #include "app.h"
 #include "meta.h"
 #include "auth.h"
+#include "disc_fs.h"
 
 static const char *TAG = "cd";
 
@@ -387,9 +388,13 @@ static bool load_disc(atapi_host_device_handle_t dev)
     }
     print_toc(&toc, cdtext);
 
-    bool has_audio = false;
+    bool has_audio = false, has_data = false;
     for (int i = 0; i < toc.num_tracks; i++) {
         has_audio |= !atapi_toc_entry_is_data(&toc.tracks[i]);
+        has_data |= atapi_toc_entry_is_data(&toc.tracks[i]);
+    }
+    if (has_data) {
+        disc_fs_mount(dev); /* data disc, or the data session of an Enhanced CD */
     }
     if (!has_audio) {
         /* Data-only disc: nothing to play, no metadata lookup. The player stays without a disc (so the UI shows
@@ -433,6 +438,7 @@ static void unload(void)
 {
     player_unload_disc();
     meta_disc_unloaded();
+    disc_fs_unmount();
     D.disc_loaded = false;
 }
 

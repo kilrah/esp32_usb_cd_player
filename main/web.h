@@ -25,6 +25,6 @@
 #include "esp_http_server.h"
 
 /** Number of URI handlers web_register() adds */
-#define WEB_URI_HANDLERS 13
+#define WEB_URI_HANDLERS 15
 
 esp_err_t web_register(httpd_handle_t server);

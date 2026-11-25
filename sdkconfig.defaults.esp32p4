@@ -29,3 +29,8 @@ CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
 # The DPI panel's DMA is restarted from the DSI ISR every frame. Flash writes (OTA, LittleFS cache) disable the
 # cache, and without this the ISR waited for them: the screen flashed during OTA and when album info was saved.
 CONFIG_LCD_DSI_ISR_CACHE_SAFE=y
+
+# PSRAM throughput through the cache (MPEG-2 decode benchmark): 128-byte L2 lines + 256 KB L2 gave memcpy
+# 53 -> 78 MB/s and decoding 32 -> 39 fps; 512 KB added nothing
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
