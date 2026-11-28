@@ -433,6 +433,12 @@ esp_err_t dvd_pgc_load(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn,
             }
         }
     }
+    if (err == ESP_OK && disc->css.ok) {
+        const uint8_t *k = domain == DVD_DOM_TT ? disc->key_tt[vts] : domain == DVD_DOM_VTSM ? disc->key_vtsm[vts] :
+                           disc->key_vmgm;
+        memcpy(t->key, k, DVD_KEY_SIZE);
+        t->scrambled = k[0] | k[1] | k[2] | k[3] | k[4];
+    }
     if (err == ESP_OK) {
         static const char *const dom[] = {"FP", "VMGM", "VTSM", "TT"};
         ESP_LOGI(TAG, "%s %d PGC %d: %"PRIu32" s, %d cells, %d programs, %u/%u/%u commands, %d chapters, "
@@ -510,6 +516,8 @@ void dvd_close(dvd_disc_t *disc)
     }
 }
 
+static void css_keys(dvd_disc_t *disc);
+
 esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc)
 {
     dvd_close(disc);
@@ -571,9 +579,44 @@ esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc)
     for (int i = 1; i <= DVD_MAX_VTS; i++) {
         cached += disc->vts[i] != NULL;
     }
+    css_keys(disc);
     ESP_LOGI(TAG, "DVD \"%s\": %d titles, %d title sets (%d IFOs cached, %u KB), first play PGC %s", disc->label,
              disc->n_titles, n_vts, cached, (unsigned)(disc->cache_bytes / 1024), be32(vmg.data + 0x84) ? "yes" : "no");
     return ESP_OK;
+}
+
+/** CSS: authenticate and read the title key of every VOB set (each key needs a new authentication: done here,
+ *  before playback, while the file system is held anyway) */
+static void css_keys(dvd_disc_t *disc)
+{
+    atapi_host_device_handle_t dev = disc_fs_device();
+    if (!dev || dvd_css_open(dev, &disc->css) != ESP_OK || !disc->css.ok) {
+        if (disc->css.css) {
+            ESP_LOGW(TAG, "CSS disc without keys: scrambled sectors can't be played");
+        }
+        return;
+    }
+    int keys = 0, scrambled = 0;
+    const uint8_t zero[DVD_KEY_SIZE] = {0};
+    if (be32(disc->vmg + 0xC0)) {
+        keys++;
+        dvd_css_title_key(dev, &disc->css, disc->vmg_lba + be32(disc->vmg + 0xC0), disc->key_vmgm);
+        scrambled += memcmp(disc->key_vmgm, zero, DVD_KEY_SIZE) != 0;
+    }
+    for (int v = 1; v <= DVD_MAX_VTS; v++) {
+        if (!disc->vts[v]) {
+            continue;
+        }
+        if (be32(disc->vts[v] + 0xC0)) {
+            keys++;
+            dvd_css_title_key(dev, &disc->css, disc->vts_lba[v] + be32(disc->vts[v] + 0xC0), disc->key_vtsm[v]);
+            scrambled += memcmp(disc->key_vtsm[v], zero, DVD_KEY_SIZE) != 0;
+        }
+        keys++;
+        dvd_css_title_key(dev, &disc->css, disc->vts_lba[v] + be32(disc->vts[v] + 0xC4), disc->key_tt[v]);
+        scrambled += memcmp(disc->key_tt[v], zero, DVD_KEY_SIZE) != 0;
+    }
+    ESP_LOGI(TAG, "CSS: %d title keys read, %d VOB sets scrambled", keys, scrambled);
 }
 
 void dvd_title_seek(const dvd_pgc_t *t, uint32_t ms, int *cell, uint32_t *lba)

@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 #include "usb/atapi_fs.h"
+#include "dvd_css.h"
 
 #define DVD_MAX_TITLES   99
 #define DVD_MAX_VTS      99
@@ -74,6 +75,11 @@ typedef struct {
     size_t vts_len[DVD_MAX_VTS + 1];
     uint32_t vts_lba[DVD_MAX_VTS + 1];
     size_t cache_bytes;
+    /* CSS: title keys of the VOB sets (all zeros: not scrambled), read when the disc is opened */
+    dvd_css_t css;
+    uint8_t key_vmgm[DVD_KEY_SIZE];
+    uint8_t key_vtsm[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
+    uint8_t key_tt[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
 } dvd_disc_t;
 
 /** A program chain ready to play */
@@ -98,6 +104,8 @@ typedef struct {
     uint32_t palette[16];    /* 0x00YYCrCb */
     uint16_t next_pgcn, prev_pgcn, goup_pgcn;
     uint8_t still;           /* still time at the end of the PGC */
+    bool scrambled;          /* CSS: its sectors are descrambled with key */
+    uint8_t key[DVD_KEY_SIZE];
     uint8_t n_pre, n_post, n_cell;
     uint8_t cmds[DVD_MAX_CMDS][8]; /* pre, then post, then cell commands */
     /* time map: VOBU sector every tmap_unit_s seconds of the title (absolute sectors) */

@@ -78,13 +78,14 @@ typedef struct {
 #define REF_DISP 2
 
 typedef struct {
-    int64_t us_decode, us_demux, us_repack, us_ppa;
+    int64_t us_decode, us_demux, us_repack, us_ppa, us_css;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
 } stats_t;
 
 static struct {
-    bool running, stop, fast, nodisp, skip_b;
+    bool running, stop, fast, nodisp;
+    bool no_skip_b;         /* test (api/video?skip=0): never skip B pictures (default: skip when behind) */
     char path[128];
     uint8_t *chunk_mem;
     QueueHandle_t free_chunks, full_chunks, display_q;
@@ -278,6 +279,13 @@ static void read_title(void)
         }
         ch.len = n * PACK;
         ch.cell = cell;
+        if (V.title->scrambled) {
+            int64_t t0 = esp_timer_get_time();
+            for (uint32_t i = 0; i < n; i++) {
+                dvd_css_descramble(V.title->key, ch.data + i * PACK); /* CSS: before the demux */
+            }
+            V.st.us_css += esp_timer_get_time() - t0;
+        }
         feed_audio(ch.data, ch.len);
         V.st.bytes += ch.len;
         lba += n;
@@ -447,7 +455,7 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             const mpeg2_picture_t *p = info->current_picture;
             V.frames[idx].fields = p->nb_fields ? p->nb_fields : 2;
             /* Behind schedule: don't decode B pictures (nothing refers to them) until the display has caught up */
-            bool skip = (p->flags & PIC_MASK_CODING_TYPE) == PIC_FLAG_CODING_TYPE_B && !V.fast && V.skip_b && V.showing &&
+            bool skip = (p->flags & PIC_MASK_CODING_TYPE) == PIC_FLAG_CODING_TYPE_B && !V.fast && !V.no_skip_b && V.showing &&
                         (V.lag >= LAG_SKIP || uxQueueMessagesWaiting(V.display_q) < LOW_WATER || V.av_behind);
             mpeg2_skip(d, skip);
             V.frames[idx].skipped = skip;
@@ -1013,7 +1021,7 @@ static void display_task(void *arg)
         if (!V.fast) {
             if ((int32_t)(board_lcd_refresh_count() - (show_at - 1)) > 0) {
                 V.st.late++;
-                if (!V.skip_b) {
+                if (V.no_skip_b) {
                     /* without skipping: flip now and continue the cadence from here (the video falls behind) */
                     show_at = board_lcd_refresh_count() + 1;
                 } /* with skipping: flip now, the timeline stays; skipped B pictures catch up */
@@ -1715,7 +1723,7 @@ int video_status_json(char *out, size_t cap)
                     "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
                     "\"I\":%"PRIu32",\"P\":%"PRIu32",\"B\":%"PRIu32",\"window\":{\"s\":%.1f,\"dec_fps\":%.1f,"
                     "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,"
-                    "\"read_kBps\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
+                    "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
                     V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
@@ -1726,7 +1734,7 @@ int video_status_json(char *out, size_t cap)
                     dec * 1e6 / dt, disp * 1e6 / dt, (s.us_decode - l.us_decode) * 100.0 / dt,
                     (s.us_demux - l.us_demux) * 100.0 / dt,
                     disp ? (s.us_repack - l.us_repack) / 1000.0 / disp : 0.0,
-                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, refresh_meas, V.refresh_hz);
+                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt, refresh_meas, V.refresh_hz);
 }
 
 /* Test: libmpeg2's C versions instead of the PIE ones (pie=0/1) */
@@ -1907,7 +1915,7 @@ esp_err_t video_handler(httpd_req_t *req)
         video_stop_wait(); /* under the control lock: a pending end-of-stream event can't restart it */
     } else if (httpd_query_key_value(q, "title", tnum, sizeof(tnum)) == ESP_OK) {
         V.nodisp = false;
-        V.skip_b = skip[0] != '0';
+        V.no_skip_b = skip[0] == '0';
         int title = atoi(tnum);
         esp_err_t err = chap[0] ? video_play_chapter(title, atoi(chap)) : video_play_title(title, atoi(tsec) * 1000);
         if (err != ESP_OK) {
@@ -1915,7 +1923,7 @@ esp_err_t video_handler(httpd_req_t *req)
         }
     } else if (path[0]) {
         V.nodisp = nodisp[0] == '1';
-        V.skip_b = skip[0] != '0';
+        V.no_skip_b = skip[0] == '0';
         esp_err_t err = video_start(path, fast[0] == '1' || V.nodisp);
         if (err != ESP_OK) {
             return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));

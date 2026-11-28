@@ -4,8 +4,9 @@ Plays DVD-Video discs on the Guition JC1060P470-V2 (1024x600 panel) with sound: 
 chapters, seeking, a transport bar over the video. It links **libmpeg2** and **liba52**, both GPL-2.0-or-later
 ([components/libmpeg2/README.md](../components/libmpeg2/README.md),
 [components/liba52/README.md](../components/liba52/README.md)): the firmware built from this branch is GPL. Keep
-it off `main` until the licensing is decided. Only P4 builds include it (`HAVE_DVD_VIDEO`); unencrypted discs only
-(no CSS).
+it off `main` until the licensing is decided. The CSS code ([main/dvd_css.c](../main/dvd_css.c),
+[main/dvd_csstables.h](../main/dvd_csstables.h)) is adapted from libdvdcss, GPL-2.0-or-later too. Only P4 builds
+include it (`HAVE_DVD_VIDEO`).
 
 Developed on a rev 1.x P4 (`p4` preset) and mostly a rev 3.2 P4 (`p4v3`, 400 MHz), which is the one that keeps up
 with heavy content.
@@ -66,6 +67,23 @@ with heavy content.
 - Tested with a DVDStyler-style disc (NTSC 16:9 menus, PAL title): first play -> title menu -> chapter menu pages
   (`LinkPGCN`) -> `JumpVTS_PTT`; menu key and resume; end of title -> `CallSS` root menu.
 
+## CSS (scrambled discs)
+
+[main/dvd_css.c](../main/dvd_css.c), adapted from libdvdcss's `css.c` (its `csstables.h` is
+[main/dvd_csstables.h](../main/dvd_csstables.h), unchanged): the drive commands go through
+`atapi_host_execute_cdb()` as raw MMC CDBs (REPORT KEY, SEND KEY, READ DVD STRUCTURE; fixed reply sizes, so the
+allocation length is exact, as the JMicron bridge needs).
+
+- When the disc is opened (`dvd_open`, with all the IFOs): copyright info; if CSS, authentication (bus key), the
+  disc key block decrypted with one of libdvdcss's 31 public player keys, then a new authentication and the title
+  key for each VOB set (VMG menus, each title set's menus and titles; all zeros: not scrambled). Each PGC carries
+  its VOB set's key; the reader descrambles the sectors whose PES scrambling flag is set, before the demux.
+- Without authentication the drive refuses scrambled sectors: sense 05/6F/03 ("read of scrambled sector without
+  authentication") on the first one. A region mismatch shows as no title key / ASF 0 (logged with the disc's and
+  the drive's region masks); changing the drive's region is left to the user (it has a limited number of changes).
+- Tested with a region 2 disc (all 3 VOB sets scrambled) in a drive set to region 2: keys at boot in ~0.4 s,
+  descrambling ~3 % of core 0 at 1 MB/s.
+
 ## UI ([main/ui_dvd.c](../main/ui_dvd.c))
 
 - DVD in the drive: a DVD screen over the player (label, title count, main title = longest, Play = the disc's first
@@ -84,7 +102,7 @@ with heavy content.
 | `GET /api/dvd` | Title list `{"label", "titles": [{"n", "vts", "duration_ms", "chapters", "angles"}], "vm": {domain, PGC, cell, button, registers}, "menu": {subpicture, sprite, buttons}, "playing", "eos", "still"}` |
 | `GET /api/dvd?first=1` | Start the disc with its first play PGC (menus) |
 | `GET /api/dvd?key=up\|down\|left\|right\|enter`, `?btn=N`, `?menu=root\|title`, `?resume=1` | Remote control: move the highlight, activate a button, menu key, back to the title |
-| `GET /api/video?title=N[&chapter=M\|&t=<s>]` | Play (also `skip=0`: no B skipping, `audio=0`: video only) |
+| `GET /api/video?title=N[&chapter=M\|&t=<s>]` | Play (also `skip=0`: no B skipping (it is on by default, also for playback started by the menus), `audio=0`: video only) |
 | `GET /api/video?stop=1` | Stop |
 | `GET /api/video` | Status and the counters since the previous call: decoded/displayed/late/skipped, queue, A/V offset and corrections, audio frames/underruns/buffered, decoder load, conversion and PPA time, refresh rate |
 | `GET /api/video?path=/VIDEO_TS/VTS_01_1.VOB[&fast=1\|&nodisp=1]` | Play a VOB file without navigation (as fast as possible / decode only) |
@@ -102,6 +120,7 @@ with heavy content.
 | PPA, 720x576 YUV420 -> 990x576 RGB565 | 22.5 ms | 11.5 ms |
 | AC-3 stereo, 320 kbit/s | | 10.3 ms per 32 ms frame (core 0) |
 | MPEG-1 Layer II stereo | | 1.6 ms per 24 ms frame (core 0) |
+| CSS descrambling | | ~3 % of core 0 at 1 MB/s |
 
 The PSRAM bandwidth is the shared limit (panel scan-out ~61 MB/s at 50 Hz, PPA, decoder, conversion). Easy content
 plays without skipping; heavy content (fast motion, high bitrate) runs the decoder at ~97 % and skips ~0.5 B
@@ -109,7 +128,8 @@ pictures per second on the V3 with the conversion on core 0.
 
 ## Not done
 
-- CSS (encrypted discs), subtitles (subpictures are only shown in menus), angle selection (angle 1 is played),
+- CSS without a drive authentication (title key cracking from scrambled sectors), drives of another region.
+- Subtitles (subpictures are only shown in menus), angle selection (angle 1 is played),
   audio / subtitle stream selection from the UI (the VM's audio stream, else the first available one, is played).
 - VM: navigation timer (SPRM 9/10, logged), parental management, VOBU stills, highlight time windows (a button
   table holds until the next one), forced-activate buttons, menu languages other than the first / English,
