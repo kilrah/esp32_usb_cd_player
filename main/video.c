@@ -494,7 +494,8 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
     }
 }
 
-static void decoder_task(void *arg)
+/** One stream (run by the decoder task) */
+static void decode_stream(void)
 {
     mpeg2dec_t *d = mpeg2_init();
     mpeg2_mt_enable(V.mt_ok && !V.no_mt && V.repack_mode); /* slices on both cores (not with the convert hook) */
@@ -588,7 +589,21 @@ static void decoder_task(void *arg)
         xQueueSend(V.free_chunks, &c, 0);
     }
     xSemaphoreGive(V.done);
-    vTaskDeleteWithCaps(NULL); /* created WithCaps */
+}
+
+/*
+ * The decoder task stays: its stack must be DMA-capable internal RAM (the PIE IDCT's scratch data), which is
+ * short and fragments. Created at every start, it once found no free block large enough after the display task's
+ * stack had taken part of the largest one ("no internal RAM for the decoder task").
+ */
+static TaskHandle_t s_dec_task;
+
+static void decoder_task(void *arg)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        decode_stream();
+    }
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1102,11 +1117,9 @@ static void control_task(void *arg)
     }
     V.t_start = V.t_last = esp_timer_get_time();
     xTaskCreatePinnedToCore(display_task, "vdisp", 4096, NULL, 6, NULL, 0);
-    /* priority 1: below LVGL (2, same core): the UI and touch stay responsive while the decoder is busy */
-    /* The PIE IDCT keeps its scratch area on the stack, and PIE can't store to the LP SRAM (0x5010xxxx) that a
-     * plain internal allocation may return when internal RAM runs low: DMA-capable (HP) internal RAM only */
-    if (xTaskCreatePinnedToCoreWithCaps(decoder_task, "vdec", 8192, NULL, 1, NULL, 1,
-                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+    if (s_dec_task) { /* the decoder (core 1, created at init) */
+        xTaskNotifyGive(s_dec_task);
+    } else {
         snprintf(V.error, sizeof(V.error), "no internal RAM for the decoder task");
         ESP_LOGE(TAG, "%s", V.error);
         V.stop = true;
@@ -1178,6 +1191,14 @@ static esp_err_t init_once(void)
     ESP_RETURN_ON_ERROR(ppa_register_client(&blend, &V.ppa_blend), TAG, "PPA blend");
     V.done = xSemaphoreCreateCounting(3, 0);
     /* slice worker on core 0, below the display, audio and reader tasks */
+    /* priority 1: below LVGL (2, same core): the UI and touch stay responsive while the decoder is busy */
+    /* The PIE IDCT keeps its scratch area on the stack, and PIE can't store to the LP SRAM (0x5010xxxx) that a
+     * plain internal allocation may return when internal RAM runs low: DMA-capable (HP) internal RAM only */
+    if (xTaskCreatePinnedToCoreWithCaps(decoder_task, "vdec", 4096, NULL, 1, &s_dec_task, 1, /* ~1.1 KB used */
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+        ESP_LOGE(TAG, "No internal RAM for the decoder task");
+        s_dec_task = NULL;
+    }
     V.mt_ok = mpeg2_mt_init(0, 2) == 0;
     if (!V.mt_ok) {
         ESP_LOGW(TAG, "No slice worker: decoding on one core");
