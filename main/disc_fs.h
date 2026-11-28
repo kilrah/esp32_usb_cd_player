@@ -24,6 +24,9 @@ void disc_fs_unmount(void);
 atapi_fs_handle_t disc_fs_get(void);
 void disc_fs_put(void);
 
+/** As disc_fs_get(), but gives up after @p ms (NULL): the video reader holds it while it plays */
+atapi_fs_handle_t disc_fs_get_timeout(uint32_t ms);
+
 /** The drive of the mounted file system (valid while disc_fs_get() holds it) */
 atapi_host_device_handle_t disc_fs_device(void);
 

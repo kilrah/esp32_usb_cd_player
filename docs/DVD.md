@@ -1,11 +1,11 @@
 # DVD-Video playback (experiment, `dvd` branch, ESP32-P4)
 
-Plays DVD-Video discs on the Guition JC1060P470-V2 (1024x600 panel) with sound: title list, chapters, seeking,
-a transport bar over the video. It links **libmpeg2** and **liba52**, both GPL-2.0-or-later
+Plays DVD-Video discs on the Guition JC1060P470-V2 (1024x600 panel) with sound: the disc's menus, title list,
+chapters, seeking, a transport bar over the video. It links **libmpeg2** and **liba52**, both GPL-2.0-or-later
 ([components/libmpeg2/README.md](../components/libmpeg2/README.md),
 [components/liba52/README.md](../components/liba52/README.md)): the firmware built from this branch is GPL. Keep
 it off `main` until the licensing is decided. Only P4 builds include it (`HAVE_DVD_VIDEO`); unencrypted discs only
-(no CSS), no menus.
+(no CSS).
 
 Developed on a rev 1.x P4 (`p4` preset) and mostly a rev 3.2 P4 (`p4v3`, 400 MHz), which is the one that keeps up
 with heavy content.
@@ -18,7 +18,7 @@ with heavy content.
 | decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Stack in DMA-capable internal RAM (PIE can't store to LP SRAM) |
 | display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420, PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
 | audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) to I2S at 48 kHz; the playback clock |
-| `vcmd` (0, 4) | UI commands (play, seek, chapter, stop) in order; start/stop paths share one lock (web API and UI) |
+| `vcmd` (0, 4) | UI commands (play, seek, chapter, stop, menu keys and buttons) and the end-of-stream events, in order: runs the VM; start/stop paths share one lock (web API and UI) |
 
 - **Decode-ahead:** as many converted frames as PSRAM allows (~30 x 622 KB), pre-roll of 3/4 of the queue (~1 s)
   before the first picture; B pictures are skipped (never I/P) when the queue runs low, the display had to wait,
@@ -34,20 +34,52 @@ with heavy content.
   40 ms. Moved to core 0: 4x fewer skipped pictures on heavy content (V3). `api/video?conv=0` puts it back in the
   decoder (libmpeg2's convert hook; B pictures then never write a full planar frame).
 
+## Menus and navigation
+
+- **IFOs** ([main/dvd_ifo.c](../main/dvd_ifo.c)): any program chain (PGC) loads, first play, VMG menus
+  (`VIDEO_TS.VOB`), title set menus (`VTS_nn_0.VOB`) and titles, with its pre/post/cell commands, cell still times
+  and commands, palette, audio and subpicture stream control. All IFOs are read and cached when the disc is
+  opened (up to 2 MB; the test discs' were 100-170 KB): the video reader holds `disc_fs` (a mutex, not a reference
+  count) for as long as a stream plays, so the VM can't read an IFO then. Discs hop between title sets (title 3 ->
+  its menu -> VMG -> VTS 1 menu); with only one title set cached, the VM's command task blocked for the rest of the
+  title and every queued UI command with it. An IFO that isn't cached is read if `disc_fs` is free within 1 s,
+  else the link fails. `api/cd/ls` and `api/cd/get` answer 503 while a video plays instead of blocking the server.
+- **VM** ([main/dvd_vm.c](../main/dvd_vm.c)): 16 GPRMs (counter mode too), 24 SPRMs, all 7 command types (field
+  layouts as in libdvdnav's decoder), links, jumps, CallSS with a resume point, RSM. Each entry point (first play,
+  title, menu key, resume, button, cell end) runs until there is something to play, a still or the end. The VM loads
+  PGCs into a second buffer, so the playing one is untouched until the pipeline has stopped (a button that only sets
+  a register doesn't interrupt anything).
+- **Playback by cells:** a stream plays up to the next cell that needs the VM (still time or cell command) or the
+  end of the PGC. At the end of the stream the display keeps the last picture (the overlays still follow) and the
+  VM decides: still (255 = until a button), cell command, next cell, PGC still, post commands. A new PGC continues
+  seamlessly on the last picture. Short streams (a menu's few pictures) end the pre-roll when the decoder is done.
+- **Subpictures and buttons** ([main/dvd_menu.c](../main/dvd_menu.c)): in menu domains, the PGC's subpicture
+  stream (wide number for 16:9, else 4:3) is assembled from the demux and RLE-decoded; the navigation packs' PCI
+  gives the buttons (the button group for the display type), their highlight colors and commands. The subpicture
+  with the selected button's highlight (or action colors once activated) is rendered into an ARGB8888 sprite at
+  screen scale and blended over the picture by the PPA (per-pixel alpha). Forced selected button, auto-action
+  buttons, up/down/left/right navigation, SPRM 8.
+- Tested with a DVDStyler-style disc (NTSC 16:9 menus, PAL title): first play -> title menu -> chapter menu pages
+  (`LinkPGCN`) -> `JumpVTS_PTT`; menu key and resume; end of title -> `CallSS` root menu.
+
 ## UI ([main/ui_dvd.c](../main/ui_dvd.c))
 
-- DVD in the drive: a DVD screen over the player (label, title count, main title = longest, Play, the title list,
-  eject, settings).
+- DVD in the drive: a DVD screen over the player (label, title count, main title = longest, Play = the disc's first
+  play and menus, the title list = a title directly, eject, settings).
+- Menus: a tap on a button activates it; a tap elsewhere does nothing (a long press shows the bar, for stop and
+  volume). The bar hides when a menu starts.
 - Playing: LVGL runs on its own screen, its flush callback swapped so the bar's rows go into an overlay buffer
   instead of the panel; the display task blends it (alpha 215) over the video while shown. A tap shows / hides
   it, it hides after 4 s (not while paused). Previous chapter (restarts the chapter after 3 s), -30 s, play/pause,
-  +30 s, next chapter, stop, seek bar, volume.
+  +30 s, next chapter, stop, menu (in a title: the root menu; in a menu: resume), seek bar, volume.
 
 ## Web API (test / debug)
 
 | Request | |
 |---|---|
-| `GET /api/dvd` | Title list `{"label", "titles": [{"n", "vts", "duration_ms", "chapters", "angles"}]}` |
+| `GET /api/dvd` | Title list `{"label", "titles": [{"n", "vts", "duration_ms", "chapters", "angles"}], "vm": {domain, PGC, cell, button, registers}, "menu": {subpicture, sprite, buttons}, "playing", "eos", "still"}` |
+| `GET /api/dvd?first=1` | Start the disc with its first play PGC (menus) |
+| `GET /api/dvd?key=up\|down\|left\|right\|enter`, `?btn=N`, `?menu=root\|title`, `?resume=1` | Remote control: move the highlight, activate a button, menu key, back to the title |
 | `GET /api/video?title=N[&chapter=M\|&t=<s>]` | Play (also `skip=0`: no B skipping, `audio=0`: video only) |
 | `GET /api/video?stop=1` | Stop |
 | `GET /api/video` | Status and the counters since the previous call: decoded/displayed/late/skipped, queue, A/V offset and corrections, audio frames/underruns/buffered, decoder load, conversion and PPA time, refresh rate |
@@ -55,6 +87,7 @@ with heavy content.
 | `GET /api/video?pie=0\|1\|m\|i\|v` | C or PIE (all / MC only / IDCT only); `v` checks every IDCT against the C one and logs mismatches |
 | `GET /api/video?probe=1` | PIE instruction probes and the IDCT unit test on the chip (console) |
 | `GET /api/video?dump=packed\|fb` | After a stop: the last picture (PPA input) or the frame buffer |
+| `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600) |
 | `GET /api/video?membench=1` | PSRAM memcpy throughput |
 
 ## Measurements
@@ -71,8 +104,11 @@ pictures per second on the V3 with the conversion on core 0.
 
 ## Not done
 
-- CSS (encrypted discs), menus / VM commands, subtitles, angle selection (angle 1 is played), audio / subtitle
-  stream selection (the first AC-3 stream is played).
+- CSS (encrypted discs), subtitles (subpictures are only shown in menus), angle selection (angle 1 is played),
+  audio / subtitle stream selection from the UI (the VM's audio stream, else the first available one, is played).
+- VM: navigation timer (SPRM 9/10, logged), parental management, VOBU stills, highlight time windows (a button
+  table holds until the next one), forced-activate buttons, menu languages other than the first / English,
+  chapters spanning several PGCs.
 - MPEG audio, LPCM, DTS.
 - Deinterlacing (interlaced content is shown woven).
 - The app slot is ~96 % full: the partition table needs bigger app slots before more goes in (needs a cable flash).

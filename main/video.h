@@ -25,7 +25,15 @@ typedef enum {
     VCMD_SEEK,          /* b = title time (ms) */
     VCMD_PAUSE,         /* toggle */
     VCMD_STOP,
+    VCMD_FIRST_PLAY,    /* start the disc as a player does: first play PGC, menus */
+    VCMD_MENU,          /* a = DVD_MENU_TITLE / DVD_MENU_ROOT */
+    VCMD_RESUME,        /* back to the title after a menu call */
+    VCMD_BUTTON,        /* a = menu button to activate */
+    VCMD_KEY,           /* a = dvd_key_t (move the highlight), or VIDEO_KEY_ENTER */
+    VCMD_EOS,           /* internal: end of the stream (a = play generation) */
 } video_cmd_t;
+
+#define VIDEO_KEY_ENTER 4
 
 /** Queue a command (doesn't block: starting and seeking take up to a few seconds) */
 esp_err_t video_cmd(video_cmd_t cmd, int a, uint32_t b);
@@ -34,6 +42,9 @@ typedef struct {
     bool active;        /* a title is playing (or paused) */
     bool paused;
     bool showing;       /* pre-roll done: pictures on screen */
+    bool menu;          /* in a menu (not a title) */
+    int buttons;        /* menu buttons on screen */
+    bool can_resume;    /* a title to go back to from the menu */
     int title, chapter, chapters;
     uint32_t pos_ms, duration_ms;
 } video_state_t;

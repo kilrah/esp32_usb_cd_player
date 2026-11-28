@@ -1,8 +1,9 @@
 /*
- * DVD-Video navigation data (IFO files): titles, chapters, cells, time maps
+ * DVD-Video navigation data (IFO files): titles, menus, program chains (PGCs) with their cells and commands
  *
- * Read from the mounted disc file system (disc_fs). Only what plain playback needs: no VM commands, menus or
- * parental management. Multi-angle titles play angle 1.
+ * Read from the mounted disc file system (disc_fs). The IFOs stay cached: the VM needs them while a video plays,
+ * and the video reader holds the file system meanwhile.
+ * Multi-angle titles play angle 1. No parental management.
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
@@ -15,15 +16,35 @@
 #include "usb/atapi_fs.h"
 
 #define DVD_MAX_TITLES   99
+#define DVD_MAX_VTS      99
 #define DVD_MAX_CHAPTERS 99
 #define DVD_MAX_CELLS    255
+#define DVD_MAX_PROGRAMS 255
 #define DVD_MAX_AUDIO    8
 #define DVD_MAX_TMAP     4096
+#define DVD_MAX_CMDS     128   /* pre + post + cell commands of a PGC */
+
+/** Domains of the DVD virtual machine */
+typedef enum {
+    DVD_DOM_FP,     /* first play PGC (VIDEO_TS.IFO) */
+    DVD_DOM_VMGM,   /* video manager menus (VIDEO_TS.VOB) */
+    DVD_DOM_VTSM,   /* title set menus (VTS_nn_0.VOB) */
+    DVD_DOM_TT,     /* titles (VTS_nn_1.VOB ...) */
+} dvd_domain_t;
+
+/** Menu ids (PGCI_UT entry ids) */
+enum {
+    DVD_MENU_TITLE = 2, DVD_MENU_ROOT = 3, DVD_MENU_SUBP = 4, DVD_MENU_AUDIO = 5, DVD_MENU_ANGLE = 6,
+    DVD_MENU_PTT = 7,
+};
 
 typedef struct {
     uint32_t first_lba, last_lba; /* absolute disc sectors (inclusive) */
-    uint32_t start_ms;            /* title time at the start of the cell */
+    uint32_t start_ms;            /* PGC time at the start of the cell */
     uint32_t duration_ms;
+    uint8_t pgc_cell;             /* cell number in the PGC (1-based; differs with angle blocks) */
+    uint8_t still;                /* still time after the cell: 0 none, 1-254 s, 255 until a user action */
+    uint8_t cmd;                  /* cell command number (1-based), 0 none */
 } dvd_cell_t;
 
 typedef struct {
@@ -38,44 +59,83 @@ typedef struct {
     uint8_t vts_ttn;    /* title number in the title set */
     uint8_t chapters;
     uint8_t angles;
-    uint32_t duration_ms; /* from its PGC (0 until loaded by dvd_title_load) */
+    uint32_t duration_ms; /* from its PGC */
 } dvd_title_info_t;
 
 typedef struct {
     char label[64];
     int n_titles;
     dvd_title_info_t titles[DVD_MAX_TITLES];
+    /* cached IFOs (PSRAM) */
+    uint8_t *vmg;
+    size_t vmg_len;
+    uint32_t vmg_lba;
+    uint8_t *vts[DVD_MAX_VTS + 1];      /* title set IFOs, by number */
+    size_t vts_len[DVD_MAX_VTS + 1];
+    uint32_t vts_lba[DVD_MAX_VTS + 1];
+    size_t cache_bytes;
 } dvd_disc_t;
 
-/** One title ready to play (its PGC) */
+/** A program chain ready to play */
 typedef struct {
-    int title;          /* 1-based */
+    dvd_domain_t domain;
+    uint8_t vts;        /* title set (0 in the VMG domains) */
+    uint16_t pgcn;      /* PGC number in its table (0: first play) */
+    int title;          /* title domain: title number (TTN) whose PGC this is, else 0 */
     uint32_t duration_ms;
     uint32_t frame_period_us; /* 40000 (25 fps) or 33367 (29.97) */
     bool wide;          /* 16:9 */
     int n_cells;
     dvd_cell_t cells[DVD_MAX_CELLS];
+    int n_programs;
+    uint8_t program_cell[DVD_MAX_PROGRAMS]; /* first cell of each program (PGC cell number, 1-based) */
     int n_chapters;
     uint8_t chapter_cell[DVD_MAX_CHAPTERS];  /* first cell (index) of each chapter */
     int n_audio;
     dvd_audio_t audio[DVD_MAX_AUDIO];
+    uint16_t audio_ctl[8];   /* per audio stream: bit 15 available, bits 10-8 stream number */
+    uint32_t subp_ctl[32];   /* per subpicture stream: bit 31 available, 4:3 / wide / letterbox / pan-scan numbers */
+    uint32_t palette[16];    /* 0x00YYCrCb */
+    uint16_t next_pgcn, prev_pgcn, goup_pgcn;
+    uint8_t still;           /* still time at the end of the PGC */
+    uint8_t n_pre, n_post, n_cell;
+    uint8_t cmds[DVD_MAX_CMDS][8]; /* pre, then post, then cell commands */
     /* time map: VOBU sector every tmap_unit_s seconds of the title (absolute sectors) */
     uint8_t tmap_unit_s;
     uint16_t n_tmap;
     uint32_t tmap[DVD_MAX_TMAP];
-} dvd_title_t;
+} dvd_pgc_t;
 
 /** Read VIDEO_TS.IFO: the title list, and each title's duration (reads the title set IFOs) */
 esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc);
 
-/** Load title @p title (1-based) of @p disc */
-esp_err_t dvd_title_load(atapi_fs_handle_t fs, const dvd_disc_t *disc, int title, dvd_title_t *t);
+/** Free the cached IFOs */
+void dvd_close(dvd_disc_t *disc);
 
-/** Cell index and disc sector to start from for a time in the title (uses the time map within the cell) */
-void dvd_title_seek(const dvd_title_t *t, uint32_t ms, int *cell, uint32_t *lba);
+/**
+ * Load a PGC: first play (pgcn ignored), a menu PGC of the VMG or of title set @p vts (pgcn: number in the
+ * menu language unit), or a title PGC of title set @p vts. Reads the title set IFO if it isn't cached (needs
+ * the disc file system).
+ */
+esp_err_t dvd_pgc_load(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn, dvd_pgc_t *p);
 
-/** Title time (ms) of chapter @p chapter (1-based) */
-uint32_t dvd_chapter_start(const dvd_title_t *t, int chapter);
+/** PGC number of menu @p menu (DVD_MENU_x) in the VMG (DVD_DOM_VMGM) or title set @p vts (DVD_DOM_VTSM) */
+esp_err_t dvd_menu_pgcn(dvd_disc_t *disc, dvd_domain_t domain, int vts, int menu, int *pgcn);
 
-/** Chapter (1-based) at title time @p ms */
-int dvd_chapter_at(const dvd_title_t *t, uint32_t ms);
+/** Title set, PGC and program of chapter @p chapter (1-based) of title @p title (1-based) */
+esp_err_t dvd_ptt(dvd_disc_t *disc, int title, int chapter, int *vts, int *pgcn, int *pgn);
+
+/** Title number (TTN) of title @p vts_ttn of title set @p vts, 0 if none */
+int dvd_vts_title(const dvd_disc_t *disc, int vts, int vts_ttn);
+
+/** Cell index and disc sector to start from for a time in the PGC (uses the time map within the cell) */
+void dvd_title_seek(const dvd_pgc_t *t, uint32_t ms, int *cell, uint32_t *lba);
+
+/** PGC time (ms) of chapter @p chapter (1-based) */
+uint32_t dvd_chapter_start(const dvd_pgc_t *t, int chapter);
+
+/** Chapter (1-based) at PGC time @p ms */
+int dvd_chapter_at(const dvd_pgc_t *t, uint32_t ms);
+
+/** Cell index of PGC cell number @p pgc_cell (1-based), -1 if not played (other angle) or out of range */
+int dvd_cell_index(const dvd_pgc_t *t, int pgc_cell);

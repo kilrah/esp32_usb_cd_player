@@ -30,13 +30,29 @@ static atapi_fs_handle_t s_fs;
 static atapi_host_device_handle_t s_dev;
 static uint32_t s_generation;
 
-static void lock(void)
+static bool lock_wait(TickType_t wait)
 {
     if (!s_lock) {
         static StaticSemaphore_t buf;
         s_lock = xSemaphoreCreateMutexStatic(&buf); /* first call is from the main task, before any request */
     }
-    xSemaphoreTake(s_lock, portMAX_DELAY);
+    return xSemaphoreTake(s_lock, wait) == pdTRUE;
+}
+
+static void lock(void)
+{
+    lock_wait(portMAX_DELAY);
+}
+
+/** Web requests: the video reader holds the file system for as long as it plays: don't block the server */
+static bool lock_web(httpd_req_t *req)
+{
+    if (lock_wait(pdMS_TO_TICKS(2000))) {
+        return true;
+    }
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_sendstr(req, "File system busy (video playing)\n");
+    return false;
 }
 
 static void unlock(void)
@@ -122,6 +138,17 @@ atapi_fs_handle_t disc_fs_get(void)
     return s_fs;
 }
 
+atapi_fs_handle_t disc_fs_get_timeout(uint32_t ms)
+{
+    if (!lock_wait(pdMS_TO_TICKS(ms))) {
+        return NULL;
+    }
+    if (!s_fs) {
+        unlock();
+    }
+    return s_fs;
+}
+
 void disc_fs_put(void)
 {
     unlock();
@@ -195,7 +222,10 @@ esp_err_t disc_fs_ls_handler(httpd_req_t *req)
     if (!line) {
         return send_err(req, ESP_ERR_NO_MEM);
     }
-    lock();
+    if (!lock_web(req)) {
+        free(line);
+        return ESP_OK;
+    }
     if (!s_fs) {
         unlock();
         free(line);
@@ -308,7 +338,9 @@ esp_err_t disc_fs_get_handler(httpd_req_t *req)
     query_param(req, "discard", discard, sizeof(discard), "0");
     query_param(req, "bs", bs_s, sizeof(bs_s), "65536");
     query_param(req, "max", max_s, sizeof(max_s), "0");
-    lock();
+    if (!lock_web(req)) {
+        return ESP_OK;
+    }
     if (!s_fs) {
         unlock();
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No file system mounted");

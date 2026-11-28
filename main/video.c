@@ -33,6 +33,8 @@
 #include "video.h"
 #include "dvd_ifo.h"
 #include "dvd_audio.h"
+#include "dvd_vm.h"
+#include "dvd_menu.h"
 
 static const char *TAG = "video";
 
@@ -92,9 +94,18 @@ static struct {
     /* DVD title playback */
     dvd_disc_t *disc;       /* title list, read when needed (disc_gen: mount it belongs to) */
     uint32_t disc_gen;
-    dvd_title_t *title;     /* the title being played (loaded, kept for the next start) */
-    bool title_mode;        /* playing a title (else a file: path) */
+    const dvd_pgc_t *title; /* the PGC being played (the VM's) */
+    bool title_mode;        /* playing a PGC (else a file: path) */
     int start_cell;
+    int end_cell;           /* last cell this stream plays: the next one needs the VM (still, cell command, end) */
+    volatile uint32_t play_gen; /* incremented at every start: tells a stale end of stream event apart */
+    volatile bool eos;      /* the stream has ended: the last picture is held */
+    volatile bool dec_done; /* the decoder has queued its last picture (short streams: the pre-roll ends) */
+    bool still_pending;     /* a timed still: the VM continues at still_until */
+    int64_t still_until;
+    /* where the picture is on screen (set by the decoder at each sequence header) */
+    float scale_x, scale_y;
+    int out_x, out_y, out_w, out_h;
     uint32_t start_lba, start_ms;
     volatile uint32_t pos_ms; /* title time of the picture on screen */
     volatile bool paused;
@@ -116,8 +127,7 @@ static struct {
     volatile bool ov_visible;
     volatile uint32_t ov_gen;   /* incremented when the overlay changes: recomposited over a paused picture */
     ppa_client_handle_t ppa_blend;
-    uint32_t title_gen;     /* mount the loaded title belongs to */
-    int preroll;            /* queued frames before playback starts */
+    int preroll;           /* queued frames before playback starts */
     volatile bool showing;  /* pre-roll done */
     uint8_t *packed;
     unsigned w, h, chroma_w, chroma_h;
@@ -239,10 +249,10 @@ static void read_title(void)
     int cell = V.start_cell;
     uint32_t lba = V.start_lba;
     esp_err_t err = ESP_OK;
-    while (!V.stop && cell < V.title->n_cells) {
+    while (!V.stop && cell <= V.end_cell) {
         const dvd_cell_t *c = &V.title->cells[cell];
         if (lba > c->last_lba) {
-            if (++cell < V.title->n_cells) {
+            if (++cell <= V.end_cell) {
                 lba = V.title->cells[cell].first_lba;
             }
             continue;
@@ -315,6 +325,30 @@ static void reader_task(void *arg)
 /* Decoder                                                                  */
 /* ------------------------------------------------------------------------ */
 
+static float floor16(float s)
+{
+    return (float)(int)(s * 16) / 16;
+}
+
+/** Scale and position of the picture on screen (the PPA scales in 1/16 steps), for the display and the menus */
+static void picture_geometry(void)
+{
+    float sy = floor16(MIN((float)BOARD_LCD_V_RES / V.h, 4.0f));
+    unsigned out_h = V.h * sy;
+    float ar = V.aspect == 3 ? 16.0f / 9 : 4.0f / 3;
+    float sx = floor16(out_h * ar / V.w);
+    if (V.w * sx > BOARD_LCD_H_RES) {
+        sx = floor16((float)BOARD_LCD_H_RES / V.w);
+    }
+    V.scale_x = sx;
+    V.scale_y = sy;
+    V.out_w = V.w * sx;
+    V.out_h = out_h;
+    V.out_x = (BOARD_LCD_H_RES - V.out_w) / 2 & ~1;
+    V.out_y = (BOARD_LCD_V_RES - V.out_h) / 2 & ~1;
+    dvd_menu_geometry(V.w, V.h, V.out_x, V.out_y, V.out_w, V.out_h);
+}
+
 /** Frame ids are index + 1, so the NULL id of a slot that was never set is recognizable */
 static int fbuf_index(const mpeg2_fbuf_t *f)
 {
@@ -384,6 +418,7 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             V.period_us = s->frame_period / 27;
             /* sequence_display aspect: pixel_width/height give the sample aspect ratio */
             V.aspect = (s->pixel_width * s->picture_width * 9 > s->pixel_height * s->picture_height * 14) ? 3 : 2;
+            picture_geometry();
             if (!V.repack_mode && mpeg2_convert(d, conv_packed, NULL) != 0) {
                 snprintf(V.error, sizeof(V.error), "unsupported chroma format / width");
                 return false;
@@ -480,6 +515,17 @@ static void decoder_task(void *arg)
                     V.nav_ms = V.title->cells[c.cell].start_ms + ms;
                     V.nav_pending = true;
                 }
+                if (sid == 0xBF && len > 1 && p[o + 6] == 0x00 && c.cell >= 0) {
+                    dvd_menu_pci(p + o + 7, len - 1); /* PCI packet of a navigation pack: buttons */
+                }
+                if (sid == 0xBD && len >= 4 && c.cell >= 0) {
+                    /* private stream 1: subpicture streams are sub-streams 0x20-0x3F */
+                    uint32_t h = o + 9 + p[o + 8];
+                    uint8_t spu = dvd_menu_spu_id();
+                    if (spu && h < o + 6 + len && p[h] == spu) {
+                        dvd_menu_spu_packet(p + h + 1, o + 6 + len - h - 1, (p[o + 7] & 0x80) != 0);
+                    }
+                }
                 uint32_t pts = 0;
                 bool has_pts = sid == 0xE0 && pes_pts(p + o, len, &pts);
                 if (sid == 0xE0 && (has_pts || V.nav_pending)) {
@@ -507,6 +553,7 @@ static void decoder_task(void *arg)
         ok = ok && !V.stop;
     }
     int end = -1;
+    V.dec_done = true;
     xQueueSend(V.display_q, &end, portMAX_DELAY);
     if (d) {
         mpeg2_close(d);
@@ -603,11 +650,6 @@ static int conv_packed(int stage, void *id, const mpeg2_sequence_t *seq, int str
     return 0;
 }
 
-static float floor16(float s)
-{
-    return (float)(int)(s * 16) / 16;
-}
-
 /* Repack mode: planar I420 -> packed (as conv_copy, for a whole frame), on the display core */
 static void repack(const frame_t *f, uint8_t *out)
 {
@@ -645,14 +687,6 @@ static void show(const frame_t *f, void *fb)
     }
     int64_t t1 = esp_timer_get_time();
 
-    float sy = floor16(MIN((float)BOARD_LCD_V_RES / V.h, 4.0f));
-    unsigned out_h = V.h * sy;
-    float ar = V.aspect == 3 ? 16.0f / 9 : 4.0f / 3;
-    float sx = floor16(out_h * ar / V.w);
-    if (V.w * sx > BOARD_LCD_H_RES) {
-        sx = floor16((float)BOARD_LCD_H_RES / V.w);
-    }
-    unsigned out_w = V.w * sx;
     ppa_srm_oper_config_t op = {
         .in = {
             .buffer = in, .pic_w = V.w, .pic_h = V.h, .block_w = V.w, .block_h = V.h,
@@ -661,12 +695,12 @@ static void show(const frame_t *f, void *fb)
         .out = {
             .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
             .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
-            .block_offset_x = (BOARD_LCD_H_RES - out_w) / 2 & ~1u, .block_offset_y = (BOARD_LCD_V_RES - out_h) / 2 & ~1u,
+            .block_offset_x = V.out_x, .block_offset_y = V.out_y,
             .srm_cm = PPA_SRM_COLOR_MODE_RGB565,
         },
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
-        .scale_x = sx,
-        .scale_y = sy,
+        .scale_x = V.scale_x,
+        .scale_y = V.scale_y,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     esp_err_t err = ppa_do_scale_rotate_mirror(V.ppa_srm, &op);
@@ -738,6 +772,40 @@ static void blend_overlay(void *fb)
     }
 }
 
+/** The menu's subpicture with the button highlight (ARGB8888, per-pixel alpha) over @p fb */
+static void blend_menu(void *fb)
+{
+    const uint32_t *px;
+    int x, y, w, h;
+    if (!dvd_menu_sprite_lock(&px, &x, &y, &w, &h)) {
+        return;
+    }
+    ppa_blend_oper_config_t op = {
+        .in_bg = {
+            .buffer = fb, .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
+            .block_w = w, .block_h = h, .block_offset_x = x, .block_offset_y = y,
+            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+        },
+        .in_fg = {
+            .buffer = px, .pic_w = w, .pic_h = h, .block_w = w, .block_h = h,
+            .blend_cm = PPA_BLEND_COLOR_MODE_ARGB8888,
+        },
+        .out = {
+            .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
+            .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES, .block_offset_x = x, .block_offset_y = y,
+            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+        },
+        .bg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
+        .fg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    esp_err_t err = ppa_do_blend(V.ppa_blend, &op);
+    dvd_menu_sprite_unlock();
+    if (err != ESP_OK && !V.error[0]) {
+        snprintf(V.error, sizeof(V.error), "PPA menu blend: %s", esp_err_to_name(err));
+    }
+}
+
 /* The panel's 3 frame buffers and their state (display task only) */
 static struct {
     esp_lcd_panel_handle_t panel;
@@ -773,8 +841,9 @@ static int compose(const frame_t *f)
     if (!ov && D.ov_in[back]) {
         clear_rows(D.fbs[back], V.ov_y, V.ov_h); /* the picture doesn't cover the borders: remove the old bar */
     }
-    show(f, D.fbs[back]);
     D.ov_seen = V.ov_gen;
+    show(f, D.fbs[back]);
+    blend_menu(D.fbs[back]);
     if (ov) {
         blend_overlay(D.fbs[back]);
     }
@@ -816,9 +885,9 @@ static void display_task(void *arg)
      * until the next one replaces it: when paused, or when the overlay changes between pictures, it is drawn again
      * with the new overlay.
      */
-    /* pre-roll: let the decoder fill the queue first (it ends early at the end of the stream: the end marker counts) */
+    /* pre-roll: let the decoder fill the queue first (or until the end of a short stream) */
     int64_t t_pre = esp_timer_get_time();
-    while (!V.stop && !V.fast && uxQueueMessagesWaiting(V.display_q) < (UBaseType_t)V.preroll &&
+    while (!V.stop && !V.fast && !V.dec_done && uxQueueMessagesWaiting(V.display_q) < (UBaseType_t)V.preroll &&
            esp_timer_get_time() - t_pre < PREROLL_MAX_MS * 1000LL) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -848,6 +917,18 @@ static void display_task(void *arg)
             continue;
         }
         if (idx < 0) {
+            if (V.title_mode && !V.stop) {
+                /* End of the stream: the last picture stays up (a still, a menu) with the overlays following, until
+                 * the VM decides what comes next */
+                V.eos = true;
+                video_cmd(VCMD_EOS, (int)V.play_gen, 0);
+                while (!V.stop) {
+                    if (held >= 0 && V.ov_gen != D.ov_seen && !V.nodisp) {
+                        flip(compose(&V.frames[held]));
+                    }
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+                }
+            }
             break;
         }
         frame_t *f = &V.frames[idx];
@@ -1075,7 +1156,7 @@ static void stop_and_wait(void)
     stop_and_wait_keep(false);
 }
 
-/** Read the DVD's title list if this disc's isn't loaded yet */
+/** Read the DVD's title list if this disc's isn't loaded yet (a new disc also resets the VM) */
 static esp_err_t dvd_ensure(void)
 {
     if (V.disc && V.disc_gen && V.disc_gen == disc_fs_generation()) {
@@ -1086,68 +1167,85 @@ static esp_err_t dvd_ensure(void)
         return ESP_ERR_NOT_FOUND;
     }
     esp_err_t err = ESP_OK;
-    if (!V.disc || V.disc_gen != disc_fs_generation()) {
-        if (!V.disc) {
-            V.disc = heap_caps_calloc(1, sizeof(*V.disc), MALLOC_CAP_SPIRAM);
-        }
-        err = V.disc ? dvd_open(fs, V.disc) : ESP_ERR_NO_MEM;
-        V.disc_gen = err == ESP_OK ? disc_fs_generation() : 0;
+    if (!V.disc) {
+        V.disc = heap_caps_calloc(1, sizeof(*V.disc), MALLOC_CAP_SPIRAM);
     }
+    err = V.disc ? dvd_open(fs, V.disc) : ESP_ERR_NO_MEM;
+    V.disc_gen = err == ESP_OK ? disc_fs_generation() : 0;
     disc_fs_put();
+    if (err == ESP_OK) {
+        V.title = NULL;
+        err = dvd_vm_reset(V.disc);
+    }
     return err;
 }
 
 static esp_err_t start_common(bool fast);
 
-/** Make @p title the loaded one (V.title) */
-static esp_err_t load_title(int title)
+/** Audio sub-stream of the PGC: the VM's audio stream if available, else the first available one */
+static void start_audio(const dvd_pgc_t *t)
 {
-    ESP_RETURN_ON_ERROR(dvd_ensure(), TAG, "not a DVD");
-    if (!V.title) {
-        V.title = heap_caps_calloc(1, sizeof(*V.title), MALLOC_CAP_SPIRAM);
-        if (!V.title) {
-            return ESP_ERR_NO_MEM;
+    if (V.no_audio) {
+        dvd_audio_stop(false); /* test: video only */
+        return;
+    }
+    int s = dvd_vm_audio_stream();
+    if (s >= 8 || !(t->audio_ctl[s] & 0x8000)) {
+        for (s = 0; s < 8 && !(t->audio_ctl[s] & 0x8000); s++) {
         }
     }
-    if (V.title->title == title && V.title_gen == disc_fs_generation()) {
-        return ESP_OK;
+    if (s >= 8 || s >= t->n_audio) {
+        dvd_audio_stop(true); /* no sound (keeps the 48 kHz rate) */
+        return;
     }
-    atapi_fs_handle_t fs = disc_fs_get();
-    if (!fs) {
-        return ESP_ERR_NOT_FOUND;
+    if (t->audio[s].coding == 0) {
+        dvd_audio_start(0x80 + ((t->audio_ctl[s] >> 8) & 7)); /* AC-3 */
+    } else {
+        dvd_audio_stop(true);
+        ESP_LOGW(TAG, "Audio coding %u not supported yet", t->audio[s].coding);
     }
-    esp_err_t err = dvd_title_load(fs, V.disc, title, V.title);
-    V.title_gen = disc_fs_generation();
-    disc_fs_put();
-    if (err != ESP_OK) {
-        V.title->title = 0;
-    }
-    return err;
 }
 
-static esp_err_t start_title(int title, uint32_t ms, bool seamless)
+/** Play the current PGC (V.title) from cell index @p cell, at PGC time @p ms (inside that cell) */
+static esp_err_t start_pgc(int cell, uint32_t ms, bool seamless)
 {
-    ESP_RETURN_ON_ERROR(load_title(title), TAG, "title %d", title);
-    if (ms >= V.title->duration_ms) {
-        ms = 0;
+    const dvd_pgc_t *t = V.title;
+    if (!t || !t->n_cells || cell < 0 || cell >= t->n_cells) {
+        return ESP_ERR_INVALID_STATE;
     }
-    dvd_title_seek(V.title, ms, &V.start_cell, &V.start_lba);
+    V.start_cell = cell;
+    V.start_lba = t->cells[cell].first_lba;
+    if (ms > t->cells[cell].start_ms) {
+        dvd_title_seek(t, ms, &V.start_cell, &V.start_lba);
+    } else {
+        ms = t->cells[cell].start_ms;
+    }
+    /* the stream goes on through cells that need nothing from the VM */
+    int e = V.start_cell;
+    while (e + 1 < t->n_cells && !t->cells[e].still && !t->cells[e].cmd) {
+        e++;
+    }
+    V.end_cell = e;
     V.start_ms = ms;
     V.pos_ms = ms;
-    snprintf(V.path, sizeof(V.path), "title %d", title);
+    V.play_gen++;
+    V.eos = false;
+    V.still_pending = false;
+    static const char *const dom[] = {"first play", "VMG menu", "VTS menu", "title"};
+    if (t->domain == DVD_DOM_TT) {
+        snprintf(V.path, sizeof(V.path), "title %d", t->title);
+    } else {
+        snprintf(V.path, sizeof(V.path), "%s %u PGC %u", dom[t->domain], t->vts, t->pgcn);
+    }
     V.title_mode = true;
-    ESP_LOGI(TAG, "Title %d from %"PRIu32" ms: cell %d, LBA %"PRIu32"%s", title, ms, V.start_cell, V.start_lba,
-             seamless ? " (seamless)" : "");
+    ESP_LOGI(TAG, "%s from %"PRIu32" ms: cells %d-%d, LBA %"PRIu32"%s", V.path, ms, V.start_cell + 1, V.end_cell + 1,
+             V.start_lba, seamless ? " (seamless)" : "");
     V.seamless = seamless;
     V.av_behind = false;
     V.nav_pending = false;
-    if (V.no_audio) {
-        dvd_audio_stop(false); /* test: video only */
-    } else if (V.title->n_audio && V.title->audio[0].coding == 0) {
-        dvd_audio_start(0x80); /* the first AC-3 stream */
-    } else if (V.title->n_audio) {
-        ESP_LOGW(TAG, "Audio coding %u not supported yet", V.title->audio[0].coding);
-    }
+    dvd_vm_started();
+    dvd_menu_reset(t);
+    start_audio(t);
     return start_common(false);
 }
 
@@ -1168,13 +1266,55 @@ static void ctl_unlock(void)
     xSemaphoreGiveRecursive(s_ctl);
 }
 
-/** Playing a title already: a new position continues on the video screen, with the last picture up */
+/** Playing a PGC already: a new position continues on the video screen, with the last picture up */
 static bool playing_title(void)
 {
     return V.running && V.title_mode;
 }
 
-static esp_err_t play_title_locked(int title, uint32_t ms);
+/** Carry out what the VM decided (ctl lock held) */
+static esp_err_t vm_do(dvd_vm_out_t o)
+{
+    switch (o.action) {
+    case DVD_VM_PLAY: {
+        bool seamless = playing_title();
+        stop_and_wait_keep(seamless);
+        dvd_vm_commit();
+        V.title = dvd_vm_pgc();
+        esp_err_t err = start_pgc(o.cell, o.ms, seamless);
+        if (err != ESP_OK) {
+            leave_ui();
+        }
+        return err;
+    }
+    case DVD_VM_STILL:
+        V.still_pending = o.still != 255;
+        V.still_until = esp_timer_get_time() + o.still * 1000000LL;
+        ESP_LOGI(TAG, "Still %s", o.still == 255 ? "until a user action" : "(timed)");
+        return ESP_OK;
+    case DVD_VM_STOP:
+        stop_and_wait();
+        return ESP_OK;
+    default:
+        return ESP_OK;
+    }
+}
+
+static esp_err_t play_title_locked(int title, uint32_t ms)
+{
+    ESP_RETURN_ON_ERROR(dvd_ensure(), TAG, "not a DVD");
+    if (playing_title() && V.title->domain == DVD_DOM_TT && V.title->title == title) {
+        /* a new position in the title being played */
+        stop_and_wait_keep(true);
+        return start_pgc(0, ms < V.title->duration_ms ? ms : 0, true);
+    }
+    dvd_vm_out_t o = dvd_vm_title(title, 1);
+    if (o.action == DVD_VM_PLAY && ms) {
+        o.ms = ms; /* start_pgc finds the cell */
+        o.cell = 0;
+    }
+    return o.action == DVD_VM_NONE ? ESP_ERR_NOT_FOUND : vm_do(o);
+}
 
 esp_err_t video_play_title(int title, uint32_t ms)
 {
@@ -1184,15 +1324,45 @@ esp_err_t video_play_title(int title, uint32_t ms)
     return err;
 }
 
-static esp_err_t play_title_locked(int title, uint32_t ms)
+static esp_err_t play_chapter_locked(int title, int chapter)
 {
-    bool seamless = playing_title();
-    stop_and_wait_keep(seamless);
-    esp_err_t err = start_title(title, ms, seamless);
-    if (err != ESP_OK) {
-        leave_ui();
+    ESP_RETURN_ON_ERROR(dvd_ensure(), TAG, "not a DVD");
+    if (playing_title() && V.title->domain == DVD_DOM_TT && V.title->title == title) {
+        stop_and_wait_keep(true);
+        return start_pgc(0, dvd_chapter_start(V.title, chapter), true);
     }
+    dvd_vm_out_t o = dvd_vm_title(title, chapter);
+    return o.action == DVD_VM_NONE ? ESP_ERR_NOT_FOUND : vm_do(o);
+}
+
+esp_err_t video_play_chapter(int title, int chapter)
+{
+    ctl_lock();
+    esp_err_t err = play_chapter_locked(title, chapter);
+    ctl_unlock();
     return err;
+}
+
+/** Start the disc like a player: first play PGC, then whatever the disc's commands say (menus) */
+static esp_err_t first_play_locked(void)
+{
+    stop_and_wait();
+    ESP_RETURN_ON_ERROR(dvd_ensure(), TAG, "not a DVD");
+    ESP_RETURN_ON_ERROR(dvd_vm_reset(V.disc), TAG, "VM");
+    V.title = NULL;
+    return vm_do(dvd_vm_first_play());
+}
+
+static esp_err_t activate_locked(int n)
+{
+    uint8_t cmd[8];
+    if (!playing_title() || !dvd_menu_activate(n, cmd)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "Button %d: %02x %02x %02x %02x %02x %02x %02x %02x", n, cmd[0], cmd[1], cmd[2], cmd[3], cmd[4],
+             cmd[5], cmd[6], cmd[7]);
+    dvd_vm_set_position(V.pos_ms);
+    return vm_do(dvd_vm_button(cmd));
 }
 
 /* ---- commands from the UI: executed in order by a task (starting / seeking takes a while) ---- */
@@ -1209,28 +1379,73 @@ static void cmd_task(void *arg)
 {
     vcmd_t c;
     for (;;) {
-        xQueueReceive(s_cmd_q, &c, portMAX_DELAY);
+        TickType_t wait = portMAX_DELAY;
+        if (V.still_pending) {
+            int64_t left = V.still_until - esp_timer_get_time();
+            wait = left > 0 ? pdMS_TO_TICKS(left / 1000) + 1 : 0;
+        }
+        if (xQueueReceive(s_cmd_q, &c, wait) != pdTRUE) {
+            /* a timed still is over */
+            ctl_lock();
+            if (V.still_pending && V.eos && playing_title()) {
+                V.still_pending = false;
+                vm_do(dvd_vm_cell_end(V.end_cell));
+            }
+            V.still_pending = false;
+            ctl_unlock();
+            continue;
+        }
         esp_err_t err = ESP_OK;
+        ctl_lock();
         switch (c.cmd) {
         case VCMD_PLAY_TITLE:
-            err = video_play_title(c.a, c.b);
+            err = play_title_locked(c.a, c.b);
             break;
         case VCMD_PLAY_CHAPTER:
-            err = video_play_chapter(c.a, c.b);
+            err = play_chapter_locked(c.a, c.b);
             break;
         case VCMD_SEEK:
-            if (V.title_mode && V.title) {
-                err = video_play_title(V.title->title, c.b);
+            if (playing_title() && V.title->domain == DVD_DOM_TT) {
+                err = play_title_locked(V.title->title, c.b);
             }
             break;
         case VCMD_STOP:
-            ctl_lock();
             stop_and_wait();
-            ctl_unlock();
+            break;
+        case VCMD_FIRST_PLAY:
+            err = first_play_locked();
+            break;
+        case VCMD_MENU:
+        case VCMD_RESUME:
+            if (V.disc && V.title) {
+                dvd_vm_set_position(V.pos_ms);
+                err = vm_do(c.cmd == VCMD_MENU ? dvd_vm_menu(c.a) : dvd_vm_resume());
+            }
+            break;
+        case VCMD_BUTTON:
+            err = activate_locked(c.a);
+            break;
+        case VCMD_KEY:
+            if (c.a == VIDEO_KEY_ENTER) {
+                err = activate_locked(dvd_menu_selected());
+            } else {
+                bool auto_action;
+                int n = dvd_menu_move((dvd_key_t)c.a, &auto_action);
+                if (auto_action) {
+                    err = activate_locked(n);
+                }
+            }
+            break;
+        case VCMD_EOS:
+            if ((uint32_t)c.a == V.play_gen && V.eos && playing_title()) {
+                dvd_vm_set_position(V.pos_ms);
+                err = vm_do(dvd_vm_cell_end(V.end_cell));
+            }
             break;
         default:
             break;
         }
+        ctl_unlock();
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Command %d: %s", c.cmd, esp_err_to_name(err));
         }
@@ -1245,7 +1460,7 @@ esp_err_t video_cmd(video_cmd_t cmd, int a, uint32_t b)
         return ESP_OK;
     }
     if (!s_cmd_q) {
-        s_cmd_q = xQueueCreate(4, sizeof(vcmd_t));
+        s_cmd_q = xQueueCreate(8, sizeof(vcmd_t));
         if (!s_cmd_q || xTaskCreatePinnedToCore(cmd_task, "vcmd", 4096, NULL, 4, NULL, 0) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
@@ -1261,6 +1476,9 @@ void video_get_state(video_state_t *st)
     st->paused = V.paused;
     st->showing = V.showing;
     if (st->active) {
+        st->menu = V.title->domain != DVD_DOM_TT;
+        st->buttons = dvd_menu_buttons();
+        st->can_resume = dvd_vm_can_resume();
         st->title = V.title->title;
         st->chapters = V.title->n_chapters;
         st->pos_ms = V.pos_ms;
@@ -1304,7 +1522,9 @@ void video_disc_mounted(void)
     bool dvd = atapi_fs_stat(fs, "/VIDEO_TS/VIDEO_TS.IFO", &st) == ESP_OK;
     disc_fs_put();
     if (dvd) {
+        ctl_lock();
         dvd_ensure();
+        ctl_unlock();
     }
 }
 
@@ -1322,31 +1542,7 @@ void video_stop_wait(void)
     ctl_unlock();
 }
 
-static esp_err_t play_chapter_locked(int title, int chapter);
-
-esp_err_t video_play_chapter(int title, int chapter)
-{
-    ctl_lock();
-    esp_err_t err = play_chapter_locked(title, chapter);
-    ctl_unlock();
-    return err;
-}
-
-static esp_err_t play_chapter_locked(int title, int chapter)
-{
-    bool seamless = playing_title();
-    stop_and_wait_keep(seamless); /* the reader holds the file system: loading a title needs it */
-    esp_err_t err = load_title(title);
-    if (err == ESP_OK) {
-        err = start_title(title, dvd_chapter_start(V.title, chapter), seamless);
-    }
-    if (err != ESP_OK) {
-        leave_ui();
-    }
-    return err;
-}
-
-/** JSON: the disc's titles */
+/** JSON: the disc's titles, the VM and menu state */
 static esp_err_t dvd_json(httpd_req_t *req)
 {
     esp_err_t err = dvd_ensure();
@@ -1354,21 +1550,65 @@ static esp_err_t dvd_json(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "No DVD");
     }
     httpd_resp_set_type(req, "application/json");
-    char line[160];
-    snprintf(line, sizeof(line), "{\"label\":\"%s\",\"titles\":[", V.disc->label);
+    char *line = malloc(2048);
+    if (!line) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    snprintf(line, 2048, "{\"label\":\"%s\",\"titles\":[", V.disc->label);
     httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
     for (int i = 0; i < V.disc->n_titles; i++) {
         const dvd_title_info_t *t = &V.disc->titles[i];
-        snprintf(line, sizeof(line), "%s{\"n\":%d,\"vts\":%u,\"duration_ms\":%"PRIu32",\"chapters\":%u,\"angles\":%u}",
+        snprintf(line, 2048, "%s{\"n\":%d,\"vts\":%u,\"duration_ms\":%"PRIu32",\"chapters\":%u,\"angles\":%u}",
                  i ? "," : "", i + 1, t->vts, t->duration_ms, t->chapters, t->angles);
         httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
     }
-    httpd_resp_send_chunk(req, "]}\n", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send_chunk(req, "],\"vm\":", HTTPD_RESP_USE_STRLEN);
+    dvd_vm_state_json(line, 2048);
+    httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send_chunk(req, ",\"menu\":", HTTPD_RESP_USE_STRLEN);
+    dvd_menu_json(line, 2048);
+    httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
+    snprintf(line, 2048, ",\"playing\":\"%s\",\"eos\":%s,\"still\":%s}\n", V.running ? V.path : "",
+             V.eos ? "true" : "false", V.still_pending ? "true" : "false");
+    httpd_resp_send_chunk(req, line, HTTPD_RESP_USE_STRLEN);
+    free(line);
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+/**
+ * GET /api/dvd: title list, VM and menu state. Remote control (queued like the UI's commands):
+ *   ?first=1 (start with the disc's first play: menus), ?menu=title|root, ?resume=1, ?btn=N (activate),
+ *   ?key=up|down|left|right|enter
+ */
 esp_err_t dvd_handler(httpd_req_t *req)
 {
+    char q[64] = "", v[12] = "";
+    httpd_req_get_url_query_str(req, q, sizeof(q));
+    esp_err_t err = ESP_OK;
+    if (httpd_query_key_value(q, "first", v, sizeof(v)) == ESP_OK) {
+        err = video_cmd(VCMD_FIRST_PLAY, 0, 0);
+    } else if (httpd_query_key_value(q, "menu", v, sizeof(v)) == ESP_OK) {
+        err = video_cmd(VCMD_MENU, strcmp(v, "title") == 0 ? DVD_MENU_TITLE : DVD_MENU_ROOT, 0);
+    } else if (httpd_query_key_value(q, "resume", v, sizeof(v)) == ESP_OK) {
+        err = video_cmd(VCMD_RESUME, 0, 0);
+    } else if (httpd_query_key_value(q, "btn", v, sizeof(v)) == ESP_OK) {
+        err = video_cmd(VCMD_BUTTON, atoi(v), 0);
+    } else if (httpd_query_key_value(q, "key", v, sizeof(v)) == ESP_OK) {
+        static const char *const keys[] = {"up", "down", "left", "right", "enter"};
+        int k = -1;
+        for (int i = 0; i < 5; i++) {
+            if (!strcmp(v, keys[i])) {
+                k = i;
+            }
+        }
+        if (k < 0) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "key=up|down|left|right|enter");
+        }
+        err = video_cmd(VCMD_KEY, k, 0);
+    }
+    if (err != ESP_OK) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, esp_err_to_name(err));
+    }
     return dvd_json(req);
 }
 
@@ -1406,6 +1646,7 @@ static esp_err_t start_common(bool fast)
     memset(&V.st, 0, sizeof(V.st));
     memset(&V.last, 0, sizeof(V.last));
     V.lag = 0;
+    V.dec_done = false;
     V.showing = false;
     V.paused = false;
     V.running = true;
@@ -1435,6 +1676,7 @@ int video_status_json(char *out, size_t cap)
     float refresh_meas = (rc - V.refresh_t0) * 1e6f / dt;
     V.refresh_t0 = rc;
     uint32_t dec = s.decoded - l.decoded, disp = s.displayed - l.displayed;
+    const bool tm = V.title_mode && V.title;
     return snprintf(out, cap,
                     "{\"running\":%s,\"fast\":%s,\"path\":\"%s\",\"error\":\"%s\",\"w\":%u,\"h\":%u,\"aspect\":%d,"
                     "\"period_us\":%"PRIu32",\"decoded\":%"PRIu32",\"displayed\":%"PRIu32",\"late\":%"PRIu32","
@@ -1448,8 +1690,8 @@ int video_status_json(char *out, size_t cap)
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
                     V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
-                    V.title_mode ? V.title->title : 0, V.title_mode ? dvd_chapter_at(V.title, V.pos_ms) : 0,
-                    V.title_mode ? V.title->n_chapters : 0, V.pos_ms, V.title_mode ? V.title->duration_ms : 0,
+                    tm ? V.title->title : 0, tm ? dvd_chapter_at(V.title, V.pos_ms) : 0,
+                    tm ? V.title->n_chapters : 0, V.pos_ms, tm ? V.title->duration_ms : 0,
                     dvd_audio_substream(), (long)V.av_diff_ms, s.av_hold, s.av_advance,
                     a_frames, a_starved, a_dec_us, a_buf, s.n_type[1], s.n_type[2], s.n_type[3], dt / 1e6,
                     dec * 1e6 / dt, disp * 1e6 / dt, (s.us_decode - l.us_decode) * 100.0 / dt,
@@ -1541,16 +1783,19 @@ static esp_err_t dump(httpd_req_t *req, const char *what)
     const uint8_t *p = NULL;
     size_t n = 0;
     const frame_t *f = &V.frames[V.dbg_frame];
-    if (V.running || !V.w) {
+    if (!strcmp(what, "screen") && D.fbs[0]) {
+        /* the frame buffer on screen (while playing too) */
+        p = D.fbs[D.shown], n = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
+        esp_cache_msync((void *)p, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+    } else if (V.running || !V.w) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "stop first");
-    }
-    if (!strcmp(what, "packed")) {
+    } else if (!strcmp(what, "packed")) {
         p = f->buf[0], n = V.w * V.h * 3 / 2;
     } else if (!strcmp(what, "fb") && V.dbg_fb) {
         p = V.dbg_fb, n = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
         esp_cache_msync((void *)p, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C); /* written by the PPA */
     } else {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "dump=packed|fb");
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "dump=packed|fb|screen");
     }
     httpd_resp_set_type(req, "application/octet-stream");
     for (size_t o = 0; o < n; o += 16384) {

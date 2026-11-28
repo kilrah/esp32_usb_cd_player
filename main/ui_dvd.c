@@ -21,6 +21,7 @@
 #include "board.h"
 #include "ui_priv.h"
 #include "video.h"
+#include "dvd_menu.h"
 #include "ui_dvd.h"
 
 #define SCR_W     BOARD_LCD_H_RES
@@ -37,7 +38,7 @@ static struct {
     const dvd_disc_t *disc_shown;
     char label_shown[64];
     /* playback */
-    lv_obj_t *main_scr, *video_scr, *bar, *bar_info, *pos, *dur, *seek, *btn_play, *vol;
+    lv_obj_t *main_scr, *video_scr, *bar, *bar_info, *pos, *dur, *seek, *btn_play, *btn_menu, *vol;
     lv_obj_t *catcher; /* over the bar while it's hidden: its controls take no touches then */
     bool vol_dragging;
     uint16_t *ov;
@@ -45,6 +46,7 @@ static struct {
     bool in_video;
     bool bar_shown;
     bool dragging;
+    bool was_menu;
     int64_t hide_at;
 } U;
 
@@ -93,15 +95,49 @@ static void overlay_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px
     lv_display_flush_ready(disp);
 }
 
+/** A tap on a menu button activates it: true if there was one */
+static bool menu_tap(void)
+{
+    lv_indev_t *in = lv_indev_active();
+    video_state_t st;
+    video_get_state(&st);
+    if (!in || !st.menu || !st.buttons) {
+        return false; /* titles may have buttons too, but their subpicture isn't shown */
+    }
+    lv_point_t p;
+    lv_indev_get_point(in, &p);
+    int b = dvd_menu_hit(p.x, p.y);
+    if (b) {
+        video_cmd(VCMD_BUTTON, b, 0);
+    }
+    return b != 0;
+}
+
+static bool in_menu(void)
+{
+    video_state_t st;
+    video_get_state(&st);
+    return st.menu;
+}
+
+/* Short taps: menu buttons; outside them in a title, show / hide the bar. In a menu a tap elsewhere doesn't bring
+ * the bar up (it would cover the menu), a long press does. (Short clicks: not sent after a long press.) */
 static void screen_click_cb(lv_event_t *e)
 {
-    if (lv_event_get_target(e) == U.video_scr) {
+    if (lv_event_get_target(e) == U.video_scr && !menu_tap() && (U.bar_shown || !in_menu())) {
         bar_show(!U.bar_shown);
     }
 }
 
-/* A tap on the hidden bar only shows it */
+/* A tap on the hidden bar only shows it (or activates a menu button there) */
 static void catcher_cb(lv_event_t *e)
+{
+    if (!menu_tap() && !in_menu()) {
+        bar_show(true);
+    }
+}
+
+static void long_press_cb(lv_event_t *e)
 {
     bar_show(true);
 }
@@ -140,6 +176,15 @@ static void btn_cb(lv_event_t *e)
         break;
     case 5:
         video_cmd(VCMD_STOP, 0, 0);
+        break;
+    case 6: /* in a title: the disc's menu; in a menu: back to the title */
+        if (st.menu) {
+            if (st.can_resume) {
+                video_cmd(VCMD_RESUME, 0, 0);
+            }
+        } else {
+            video_cmd(VCMD_MENU, DVD_MENU_ROOT, 0);
+        }
         break;
     }
 }
@@ -210,7 +255,8 @@ static void build_video_screen(void)
     U.video_scr = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(U.video_scr, lv_color_black(), 0);
     lv_obj_remove_flag(U.video_scr, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_event_cb(U.video_scr, screen_click_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(U.video_scr, screen_click_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(U.video_scr, long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 
     U.bar = lv_obj_create(U.video_scr);
     lv_obj_set_pos(U.bar, 0, BAR_Y);
@@ -234,18 +280,20 @@ static void build_video_screen(void)
     lv_obj_set_ext_click_area(U.seek, 20);
     lv_obj_add_event_cb(U.seek, seek_cb, LV_EVENT_ALL, NULL);
 
-    static const char *const syms[6] = {LV_SYMBOL_PREV, LV_SYMBOL_LEFT, LV_SYMBOL_PAUSE, LV_SYMBOL_RIGHT,
-                                        LV_SYMBOL_NEXT, LV_SYMBOL_STOP};
-    const int w = 96, gap = 16, x0 = 24; /* volume on the right */
-    for (int i = 0; i < 6; i++) {
+    static const char *const syms[7] = {LV_SYMBOL_PREV, LV_SYMBOL_LEFT, LV_SYMBOL_PAUSE, LV_SYMBOL_RIGHT,
+                                        LV_SYMBOL_NEXT, LV_SYMBOL_STOP, LV_SYMBOL_HOME};
+    const int w = 84, gap = 12, x0 = 24; /* volume on the right */
+    for (int i = 0; i < 7; i++) {
         lv_obj_t *b = bar_button(x0 + i * (w + gap), w, syms[i], i);
         if (i == 2) {
             U.btn_play = lv_obj_get_child(b, 0);
+        } else if (i == 6) {
+            U.btn_menu = lv_obj_get_child(b, 0);
         }
     }
 
     /* volume: the player's (also the CD and web UI volume) */
-    const int vx = x0 + 6 * w + 5 * gap + 40;
+    const int vx = x0 + 7 * w + 6 * gap + 40;
     lv_obj_t *icon = ui_make_label(U.bar, &font_text_28, lv_color_white(), vx, 96, 0);
     lv_label_set_text(icon, LV_SYMBOL_VOLUME_MAX);
     U.vol = lv_slider_create(U.bar);
@@ -263,7 +311,8 @@ static void build_video_screen(void)
     lv_obj_set_pos(U.catcher, 0, BAR_Y);
     lv_obj_set_size(U.catcher, SCR_W, BAR_H);
     lv_obj_add_flag(U.catcher, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(U.catcher, catcher_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(U.catcher, catcher_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(U.catcher, long_press_cb, LV_EVENT_LONG_PRESSED, NULL);
 }
 
 /* Video tasks: start / end of playback */
@@ -280,6 +329,7 @@ static void enter_video(void)
     lv_obj_invalidate(U.video_scr);
     U.in_video = true;
     U.dragging = false;
+    U.was_menu = false;
     bar_show(true);
     lvgl_port_unlock();
 }
@@ -301,8 +351,13 @@ static void leave_video(void)
 static void update_bar(const video_state_t *st)
 {
     char buf[96];
-    snprintf(buf, sizeof(buf), "Title %d    Chapter %d / %d", st->title, st->chapter, st->chapters);
+    if (st->menu) {
+        snprintf(buf, sizeof(buf), "Menu");
+    } else {
+        snprintf(buf, sizeof(buf), "Title %d    Chapter %d / %d", st->title, st->chapter, st->chapters);
+    }
     ui_set_text(U.bar_info, buf);
+    ui_set_text(U.btn_menu, st->menu ? LV_SYMBOL_NEW_LINE : LV_SYMBOL_HOME);
     if (!U.dragging) {
         fmt_ms(buf, sizeof(buf), st->pos_ms);
         ui_set_text(U.pos, buf);
@@ -332,6 +387,13 @@ static void title_cb(lv_event_t *e)
 {
     if (ui_released_inside(e)) {
         video_cmd(VCMD_PLAY_TITLE, (intptr_t)lv_event_get_user_data(e), 0);
+    }
+}
+
+static void play_cb(lv_event_t *e)
+{
+    if (ui_released_inside(e)) {
+        video_cmd(VCMD_FIRST_PLAY, 0, 0);
     }
 }
 
@@ -391,8 +453,6 @@ static void fill_titles(const dvd_disc_t *d)
     snprintf(info, sizeof(info), "DVD-Video\n%d title%s\nMain title %s", d->n_titles, d->n_titles == 1 ? "" : "s",
              dur);
     ui_set_text(U.info, info);
-    lv_obj_remove_event_cb(U.play, title_cb);
-    lv_obj_add_event_cb(U.play, title_cb, LV_EVENT_CLICKED, (void *)(intptr_t)U.main_title);
 }
 
 void ui_dvd_build(lv_obj_t *scr)
@@ -412,7 +472,7 @@ void ui_dvd_build(lv_obj_t *scr)
     U.info = ui_make_label(U.panel, &font_text_20, UI_COLOR_DIM, 40, 104, 330);
     lv_label_set_long_mode(U.info, LV_LABEL_LONG_WRAP);
     lv_obj_set_height(U.info, LV_SIZE_CONTENT);
-    U.play = panel_button(U.panel, 40, 230, 320, 100, LV_SYMBOL_PLAY "  Play", title_cb, 1);
+    U.play = panel_button(U.panel, 40, 230, 320, 100, LV_SYMBOL_PLAY "  Play", play_cb, 0);
     lv_obj_set_style_bg_color(U.play, UI_COLOR_ACCENT, 0);
     panel_button(U.panel, 40, 490, 150, 70, LV_SYMBOL_EJECT, eject_cb, 0);
     panel_button(U.panel, 210, 490, 150, 70, LV_SYMBOL_SETTINGS, menu_cb, 0);
@@ -438,6 +498,10 @@ void ui_dvd_update(void)
     }
     U.disc_shown = d;
     ui_set_hidden(U.panel, !d);
+    if (U.in_video && st.active && st.menu != U.was_menu) {
+        U.was_menu = st.menu;
+        bar_show(!st.menu);
+    }
     if (U.in_video && st.active && (U.bar_shown || st.paused)) {
         update_bar(&st); /* hidden: not redrawn (LVGL runs on the decoder's core) */
     }

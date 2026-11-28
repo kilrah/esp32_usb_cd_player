@@ -9,7 +9,7 @@ if(IDF_TARGET STREQUAL "esp32p4")
     set(board jc1060p470_v2)
     set(console_req esp_driver_usb_serial_jtag)
     # DVD video experiment (dvd branch): links libmpeg2, which is GPL (see components/libmpeg2/README.md)
-    set(video_srcs "video.c" "dvd_ifo.c" "dvd_audio.c" "ui_dvd.c" "pie_probe.c" "pie_probe.S")
+    set(video_srcs "video.c" "dvd_ifo.c" "dvd_vm.c" "dvd_menu.c" "dvd_audio.c" "ui_dvd.c" "pie_probe.c" "pie_probe.S")
     set(video_reqs libmpeg2 liba52 esp_driver_ppa esp_lcd esp_mm)
 elseif(IDF_TARGET STREQUAL "esp32s31")
     set(board s31_coreboard)
@@ -27,7 +27,7 @@ if(has_display)
     set(ui_reqs esp_lvgl_port lvgl)
 endif()
 
-idf_component_register(SRCS "disc_fs.c" "cd_player_main.c" "player.c" "audio_out.c" "net.c" "ota.c" "storage.c" "web.c" "meta.c" "meta_io.c" "discid.c" "captive_dns.c" "auth.c" "disc_fs.c"
+idf_component_register(SRCS "dvd_menu.c" "dvd_vm.c" "disc_fs.c" "cd_player_main.c" "player.c" "audio_out.c" "net.c" "ota.c" "storage.c" "web.c" "meta.c" "meta_io.c" "discid.c" "captive_dns.c" "auth.c" "disc_fs.c"
                             ${ui_srcs} ${video_srcs}
                     INCLUDE_DIRS ""
                     EMBED_TXTFILES "web/index.html"
