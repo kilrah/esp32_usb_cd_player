@@ -37,6 +37,7 @@ static struct {
     int main_title;
     const dvd_disc_t *disc_shown;
     char label_shown[64];
+    uint32_t info_shown;
     /* playback */
     lv_obj_t *main_scr, *video_scr, *bar, *bar_info, *pos, *dur, *seek, *btn_play, *btn_menu, *vol;
     lv_obj_t *catcher; /* over the bar while it's hidden: its controls take no touches then */
@@ -439,7 +440,11 @@ static void fill_titles(const dvd_disc_t *d)
     for (int i = 0; i < d->n_titles; i++) {
         const dvd_title_info_t *t = &d->titles[i];
         char buf[64], dur[16];
-        fmt_ms(dur, sizeof(dur), t->duration_ms);
+        if (t->duration_ms) {
+            fmt_ms(dur, sizeof(dur), t->duration_ms);
+        } else {
+            strlcpy(dur, "-", sizeof(dur)); /* its title set isn't loaded yet */
+        }
         snprintf(buf, sizeof(buf), "Title %d      %s      %u chapter%s", i + 1, dur, t->chapters,
                  t->chapters == 1 ? "" : "s");
         lv_obj_t *b = lv_list_add_button(U.list, i + 1 == U.main_title ? LV_SYMBOL_PLAY : NULL, buf);
@@ -492,7 +497,8 @@ void ui_dvd_update(void)
     const dvd_disc_t *d = video_dvd();
     video_state_t st;
     video_get_state(&st);
-    if (d && (d != U.disc_shown || strcmp(d->label, U.label_shown) != 0)) {
+    if (d && (d != U.disc_shown || strcmp(d->label, U.label_shown) != 0 || d->info_gen != U.info_shown)) {
+        U.info_shown = d->info_gen; /* durations filled in by the background loading */
         fill_titles(d);
         strlcpy(U.label_shown, d->label, sizeof(U.label_shown));
     }

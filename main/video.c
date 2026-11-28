@@ -84,7 +84,7 @@ typedef struct {
 
 typedef struct {
     int64_t us_decode, us_demux, us_repack, us_ppa, us_css, us_worker;
-    uint32_t sl_local, sl_remote, interlaced;
+    uint32_t sl_local, sl_remote, interlaced, no_ref;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
 } stats_t;
@@ -343,7 +343,7 @@ static void reader_task(void *arg)
         disc_fs_put();
     }
     xSemaphoreGive(V.done);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL); /* stack in PSRAM */
 }
 
 /* ------------------------------------------------------------------------ */
@@ -390,6 +390,7 @@ static int fbuf_index(const mpeg2_fbuf_t *f)
  * reference picture (corruption on motion).
  */
 static int s_defer_disp = -1, s_defer_disc = -1; /* B picture: displayed once decoded completely */
+static int s_refs;  /* reference pictures (I, P) decoded since the stream started */
 
 static void display_frame(int idx)
 {
@@ -467,6 +468,17 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             /* Behind schedule: don't decode B pictures (nothing refers to them) until the display has caught up */
             bool skip = (p->flags & PIC_MASK_CODING_TYPE) == PIC_FLAG_CODING_TYPE_B && !V.fast && !V.no_skip_b && V.showing &&
                         (V.lag >= LAG_SKIP || uxQueueMessagesWaiting(V.display_q) < LOW_WATER || V.av_behind);
+            /* A stream that starts at a seek point or a cell: pictures whose reference pictures weren't decoded are
+             * dropped (pictures before the first I; B pictures of an open GOP until 2 references). With our own
+             * frame buffers a missing reference is a NULL pointer: the motion compensation crashed on them
+             * (MINUSCULE S2, title 2 from 60 s). */
+            int ctype = p->flags & PIC_MASK_CODING_TYPE;
+            if (ctype == PIC_FLAG_CODING_TYPE_I || (ctype == PIC_FLAG_CODING_TYPE_P && s_refs > 0)) {
+                s_refs++;
+            } else if (s_refs < (ctype == PIC_FLAG_CODING_TYPE_B ? 2 : 1)) {
+                skip = true;
+                V.st.no_ref++;
+            }
             mpeg2_skip(d, skip);
             V.frames[idx].skipped = skip;
             bool tags = (p->flags & PIC_FLAG_TAGS) != 0;
@@ -507,6 +519,7 @@ static void decode_stream(void)
     mpeg2dec_t *d = mpeg2_init();
     mpeg2_mt_enable(V.mt_ok && !V.no_mt && V.repack_mode); /* slices on both cores (not with the convert hook) */
     s_defer_disp = s_defer_disc = -1;
+    s_refs = 0;
     const mpeg2_info_t *info = mpeg2_info(d);
     bool ok = d != NULL;
     bool warned_scrambled = false;
@@ -1134,7 +1147,7 @@ static void display_task(void *arg)
         board_lcd_set_refresh(0); /* panel default (a seek keeps the video rate) */
     }
     xSemaphoreGive(V.done);
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL); /* stack in PSRAM */
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1187,7 +1200,9 @@ static void control_task(void *arg)
         xQueueSend(V.free_chunks, &c, 0);
     }
     V.t_start = V.t_last = esp_timer_get_time();
-    xTaskCreatePinnedToCore(display_task, "vdisp", 4096, NULL, 6, NULL, 0);
+    /* the stream's tasks have their stacks in PSRAM: DMA-capable internal RAM is short (the USB host, Ethernet and
+     * ESP-Hosted need it), and they never write to flash */
+    xTaskCreatePinnedToCoreWithCaps(display_task, "vdisp", 4096, NULL, 6, NULL, 0, MALLOC_CAP_SPIRAM);
     if (s_dec_task) { /* the decoder (core 1, created at init) */
         xTaskNotifyGive(s_dec_task);
     } else {
@@ -1198,7 +1213,7 @@ static void control_task(void *arg)
         xQueueSend(V.display_q, &end, 0); /* lets the display task end */
         xSemaphoreGive(V.done);            /* in place of the decoder */
     }
-    xTaskCreatePinnedToCore(reader_task, "vread", 4096, NULL, 7, NULL, 0);
+    xTaskCreatePinnedToCoreWithCaps(reader_task, "vread", 4096, NULL, 7, NULL, 0, MALLOC_CAP_SPIRAM);
     for (int i = 0; i < 3; i++) {
         xSemaphoreTake(V.done, portMAX_DELAY);
     }
@@ -1216,7 +1231,7 @@ static void control_task(void *arg)
     if (!keep) {
         leave_ui();
     }
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL); /* stack in PSRAM */
 }
 
 static esp_err_t init_once(void)
@@ -1261,20 +1276,32 @@ static esp_err_t init_once(void)
     const ppa_client_config_t blend = {.oper_type = PPA_OPERATION_BLEND};
     ESP_RETURN_ON_ERROR(ppa_register_client(&blend, &V.ppa_blend), TAG, "PPA blend");
     V.done = xSemaphoreCreateCounting(3, 0);
-    /* slice worker on core 0, below the display, audio and reader tasks */
-    /* priority 1: below LVGL (2, same core): the UI and touch stay responsive while the decoder is busy */
-    /* The PIE IDCT keeps its scratch area on the stack, and PIE can't store to the LP SRAM (0x5010xxxx) that a
-     * plain internal allocation may return when internal RAM runs low: DMA-capable (HP) internal RAM only */
+    return ESP_OK;
+}
+
+static void loader_task(void *arg);
+
+void video_init(void)
+{
+    /* The decoder's and the slice worker's stacks hold the PIE IDCT's scratch data: PIE can't store to LP SRAM,
+     * which a plain internal allocation may return, so they were in DMA-capable internal RAM. That RAM is what the
+     * USB host, Ethernet and ESP-Hosted need too, and it ran out (7.7 KB free in blocks of <= 1 KB: the decoder task
+     * couldn't be created, the USB host couldn't re-claim the drive). PSRAM works for PIE stores and was measured as
+     * fast (decoder 73 % / worker 60 % vs 79 % / 65 % with internal stacks): both stacks are in PSRAM (the tasks
+     * never write to flash). Created at boot all the same. */
+    /* decoder: priority 1, below LVGL (2, same core): the UI and touch stay responsive while the decoder is busy */
     if (xTaskCreatePinnedToCoreWithCaps(decoder_task, "vdec", 4096, NULL, 1, &s_dec_task, 1, /* ~1.1 KB used */
-                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS) {
+                                        MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(TAG, "No internal RAM for the decoder task");
         s_dec_task = NULL;
     }
+    /* slice worker on core 0, below the display, audio and reader tasks */
     V.mt_ok = mpeg2_mt_init(0, 2) == 0;
     if (!V.mt_ok) {
         ESP_LOGW(TAG, "No slice worker: decoding on one core");
     }
-    return ESP_OK;
+    /* background loading of the title sets (reads the disc and authenticates: stack in PSRAM, no flash writes) */
+    xTaskCreatePinnedToCoreWithCaps(loader_task, "dvd_load", 4096, NULL, 2, NULL, 0, MALLOC_CAP_SPIRAM);
 }
 
 /** Stop playback and wait until it has stopped (up to 3 s) */
@@ -1352,6 +1379,9 @@ static esp_err_t start_pgc(int cell, uint32_t ms, bool seamless)
     if (!t || !t->n_cells || cell < 0 || cell >= t->n_cells) {
         return ESP_ERR_INVALID_STATE;
     }
+    /* CSS: a title set loaded on demand may not have its key yet; fetched now, before any sector is read (the
+     * pipeline is stopped: no authentication while scrambled sectors are being read). The PGC is the VM's. */
+    dvd_pgc_key(V.disc, (dvd_pgc_t *)t);
     V.start_cell = cell;
     V.start_lba = t->cells[cell].first_lba;
     if (ms > t->cells[cell].start_ms) {
@@ -1600,7 +1630,7 @@ esp_err_t video_cmd(video_cmd_t cmd, int a, uint32_t b)
     }
     if (!s_cmd_q) {
         s_cmd_q = xQueueCreate(8, sizeof(vcmd_t));
-        if (!s_cmd_q || xTaskCreatePinnedToCore(cmd_task, "vcmd", 4096, NULL, 4, NULL, 0) != pdPASS) {
+        if (!s_cmd_q || xTaskCreatePinnedToCoreWithCaps(cmd_task, "vcmd", 4096, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     }
@@ -1649,6 +1679,28 @@ void video_overlay_show(bool on)
 void video_overlay_changed(void)
 {
     V.ov_gen++;
+}
+
+/*
+ * Background loading of the title sets (IFO, durations, CSS keys), one per step, while no stream reads the disc
+ * (stopped, or a still at the end of a stream: menus). Each step holds the control lock: no playback starts during
+ * an authentication or a seek away from the stream. The VM loads what it needs on demand meanwhile.
+ */
+static void loader_task(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+        if (!V.disc || !V.disc_gen || V.disc_gen != disc_fs_generation() || !disc_fs_mounted() ||
+            (V.running && !V.eos)) {
+            continue;
+        }
+        ctl_lock();
+        bool more = !(V.running && !V.eos) && V.disc_gen == disc_fs_generation() && dvd_load_next(V.disc);
+        ctl_unlock();
+        if (!more) {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
 }
 
 static int8_t s_deint = -1; /* -1: not read from NVS yet */
@@ -1873,7 +1925,7 @@ static esp_err_t start_common(bool fast)
     V.paused = false;
     V.running = true;
     ESP_LOGI(TAG, "Playing %s (%s)", V.path, fast ? "as fast as possible" : "real time");
-    xTaskCreatePinnedToCore(control_task, "vctl", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCoreWithCaps(control_task, "vctl", 4096, NULL, 5, NULL, 0, MALLOC_CAP_SPIRAM);
     return ESP_OK;
 }
 

@@ -16,8 +16,8 @@ with heavy content.
 | Task (core, priority) | Work |
 |---|---|
 | reader `vread` (0, 7) | Reads the title's cells (sector ranges from the IFO) with `atapi_host_read_data`, 64 KB chunks, 24 chunks (1.5 MB) ahead. Takes the selected audio stream out of the packs right away (so the sound always has ~1.5 s buffered) |
-| decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Stack in DMA-capable internal RAM (PIE can't store to LP SRAM): 4 KB (~1.1 KB used), and the task stays from the first playback on. Created at every start, it once found no free block big enough in that short, fragmented RAM ("no internal RAM for the decoder task": Play did nothing) |
-| slice worker `vdec2` (0, 2) | Part of each picture's slices ([components/libmpeg2/libmpeg2/slice_mt.c](../components/libmpeg2/libmpeg2/slice_mt.c)): MPEG-2 slices are independent within a picture. The decoder gives the worker a slice while it has fewer than 2 waiting and decodes the others itself (the split follows the load; ~40 % on the worker on heavy content), the worker decodes with its own copy of the decoder state (taken at its first slice of each picture), and the decoder waits for it when the picture's slices are over (a hook in `mpeg2_parse()`), before the picture is reported. Repack mode only (the convert hook needs the rows in order). 4 KB stack in DMA-capable internal RAM, 3 x 64 KB slice slots in PSRAM |
+| decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Created at boot and kept. Stack 4 KB (~1.1 KB used) in PSRAM: it holds the PIE IDCT's scratch data, and PIE can't store to LP SRAM (which a plain internal allocation may return); DMA-capable internal RAM, used before, is what the USB host, Ethernet and ESP-Hosted need, and it ran out ("no internal RAM for the decoder task", the drive not re-claimed after a disc change). Measured as fast in PSRAM |
+| slice worker `vdec2` (0, 2) | Part of each picture's slices ([components/libmpeg2/libmpeg2/slice_mt.c](../components/libmpeg2/libmpeg2/slice_mt.c)): MPEG-2 slices are independent within a picture. The decoder gives the worker a slice while it has fewer than 2 waiting and decodes the others itself (the split follows the load; ~40 % on the worker on heavy content), the worker decodes with its own copy of the decoder state (taken at its first slice of each picture), and the decoder waits for it when the picture's slices are over (a hook in `mpeg2_parse()`), before the picture is reported. Repack mode only (the convert hook needs the rows in order). 4 KB stack and 3 x 64 KB slice slots in PSRAM |
 | display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420 (interlaced pictures with a linear blend deinterlace, see below), PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
 | audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) or MPEG audio frames (minimp3, CC0: [components/minimp3](../components/minimp3/README.md); Layer I/II/III, mono doubled) to I2S at the stream's rate (48 kHz); the playback clock. AC-3 is a sub-stream of private stream 1 (0x80-0x87), MPEG audio a PES stream of its own (0xC0-0xC7) |
 | `vcmd` (0, 4) | UI commands (play, seek, chapter, stop, menu keys and buttons) and the end-of-stream events, in order: runs the VM; start/stop paths share one lock (web API and UI) |
@@ -38,14 +38,31 @@ with heavy content.
 
 ## Menus and navigation
 
+- **Opening a disc** reads only `VIDEO_TS.IFO` (title list, the title sets' start sectors), the CSS disc key and the
+  VMG menu key: a disc with 32 title sets (57 titles) took 39 s to open when all the IFOs (~0.5 s of drive access
+  each, 31 s) and the 65 CSS title keys (~130 ms each) were read up front; now 0.6 s. A background task
+  (`dvd_load`) loads the title sets one by one (IFO, the titles' durations: "-" until then, CSS keys) while no
+  stream reads the disc (stopped, or a still at the end of a stream), holding the control lock for each step (no
+  playback starts during an authentication). What the VM needs earlier is loaded on demand: the IFOs by sector, not
+  through the file system (which the video reader holds), and a missing CSS key just before the stream starts
+  (`dvd_pgc_key()`, the pipeline stopped).
+- **Memory:** every task of the pipeline (decoder, worker, reader, display, control, commands, background loader)
+  has its stack in PSRAM, and LVGL allocates from PSRAM (see AGENTS.md: DMA-capable internal RAM ran out and the
+  drive couldn't be re-claimed after a disc change). Idle with a 57-title DVD: 77 KB of it free in a 70 KB block,
+  75 KB during playback.
+- **Streams that start at a seek point or a cell** drop the pictures whose references weren't decoded (pictures
+  before the first I picture; B pictures of an open GOP until two references). With our frame buffers a missing
+  reference is a NULL pointer: the motion compensation crashed on them (MINUSCULE S2 title 2 from 60 s).
 - **IFOs** ([main/dvd_ifo.c](../main/dvd_ifo.c)): any program chain (PGC) loads, first play, VMG menus
   (`VIDEO_TS.VOB`), title set menus (`VTS_nn_0.VOB`) and titles, with its pre/post/cell commands, cell still times
-  and commands, palette, audio and subpicture stream control. All IFOs are read and cached when the disc is
-  opened (up to 2 MB; the test discs' were 100-170 KB): the video reader holds `disc_fs` (a mutex, not a reference
-  count) for as long as a stream plays, so the VM can't read an IFO then. Discs hop between title sets (title 3 ->
-  its menu -> VMG -> VTS 1 menu); with only one title set cached, the VM's command task blocked for the rest of the
-  title and every queued UI command with it. An IFO that isn't cached is read if `disc_fs` is free within 1 s,
-  else the link fails. `api/cd/ls` and `api/cd/get` answer 503 while a video plays instead of blocking the server.
+  and commands, palette, audio and subpicture stream control. The IFOs stay cached (up to 4 MB; 32 title sets:
+  608 KB). The video reader holds `disc_fs` (a mutex, not a reference count) for as long as a stream plays: discs
+  hop between title sets (title 3 -> its menu -> VMG -> VTS 1 menu), and a title set IFO read through the file
+  system then blocked the VM's command task for the rest of the title. They are read by sector instead (start
+  sectors from the title table, relative to `VIDEO_TS.IFO`'s own sector: taken as absolute, every such read
+  missed and fell back to the busy file system, and titles not loaded yet failed from a menu), through the file
+  system only for title sets no title refers to, if `disc_fs` is
+  free within 1 s. `api/cd/ls` and `api/cd/get` answer 503 while a video plays instead of blocking the server.
 - **VM** ([main/dvd_vm.c](../main/dvd_vm.c)): 16 GPRMs (counter mode too), 24 SPRMs, all 7 command types (field
   layouts as in libdvdnav's decoder), links, jumps, CallSS with a resume point, RSM. Each entry point (first play,
   title, menu key, resume, button, cell end) runs until there is something to play, a still or the end. The VM loads

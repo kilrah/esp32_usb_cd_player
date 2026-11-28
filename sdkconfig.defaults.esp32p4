@@ -37,3 +37,8 @@ CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 # Per-task run time (api/video?cpu=<ms>: CPU load per task and core during video playback)
 CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+
+# LVGL's objects, styles and strings in PSRAM (main/lv_mem_psram.c): with the C library's malloc they went to
+# internal RAM (all < 4 KB) and fragmented its DMA-capable part (a 57-title DVD list: ~600 blocks, ~21 KB), so the
+# USB host could not re-claim the drive after a disc change
+CONFIG_LV_USE_CUSTOM_MALLOC=y

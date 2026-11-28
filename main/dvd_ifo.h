@@ -1,8 +1,12 @@
 /*
  * DVD-Video navigation data (IFO files): titles, menus, program chains (PGCs) with their cells and commands
  *
- * Read from the mounted disc file system (disc_fs). The IFOs stay cached: the VM needs them while a video plays,
- * and the video reader holds the file system meanwhile.
+ * Opening a disc reads only VIDEO_TS.IFO (title list, CSS disc key, VMG menu key): a disc with many title sets took
+ * 39 s to open when every title set's IFO and keys were read up front (~0.5 s of drive access per IFO, ~130 ms per
+ * key). The title sets are then loaded one by one in the background (dvd_load_next) or on demand: their IFOs are read
+ * by sector (start sectors from the title table), not through the file system, which the video reader holds while it
+ * plays. A missing CSS key is fetched with dvd_pgc_key() before a stream starts (no authentication while reading).
+ * The IFOs stay cached.
  * Multi-angle titles play angle 1. No parental management.
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
@@ -75,11 +79,17 @@ typedef struct {
     size_t vts_len[DVD_MAX_VTS + 1];
     uint32_t vts_lba[DVD_MAX_VTS + 1];
     size_t cache_bytes;
-    /* CSS: title keys of the VOB sets (all zeros: not scrambled), read when the disc is opened */
+    int n_vts;                          /* title sets on the disc */
+    uint32_t vts_sector[DVD_MAX_VTS + 1]; /* disc sector of each title set's IFO (title table + VMG sector), 0 unknown */
+    bool vts_tried[DVD_MAX_VTS + 1];    /* background loading done (or failed) for this title set */
+    int vts_loaded;                     /* title sets whose IFO is cached */
+    volatile uint32_t info_gen;         /* incremented when title durations are filled in */
+    /* CSS: title keys of the VOB sets (all zeros: not scrambled), fetched as needed */
     dvd_css_t css;
     uint8_t key_vmgm[DVD_KEY_SIZE];
     uint8_t key_vtsm[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
     uint8_t key_tt[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
+    uint8_t key_known[DVD_MAX_VTS + 1]; /* bit 0: title key, bit 1: menu key */
 } dvd_disc_t;
 
 /** A program chain ready to play */
@@ -105,6 +115,7 @@ typedef struct {
     uint16_t next_pgcn, prev_pgcn, goup_pgcn;
     uint8_t still;           /* still time at the end of the PGC */
     bool scrambled;          /* CSS: its sectors are descrambled with key */
+    bool key_pending;        /* CSS key not fetched yet: dvd_pgc_key() before playing */
     uint8_t key[DVD_KEY_SIZE];
     uint8_t n_pre, n_post, n_cell;
     uint8_t cmds[DVD_MAX_CMDS][8]; /* pre, then post, then cell commands */
@@ -119,6 +130,12 @@ esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc);
 
 /** Free the cached IFOs */
 void dvd_close(dvd_disc_t *disc);
+
+/** Background loading: the next title set not loaded yet (IFO, its titles' durations, CSS keys). false: all done */
+bool dvd_load_next(dvd_disc_t *disc);
+
+/** CSS: fetch the PGC's title key if it isn't known yet (call with no stream reading the disc) */
+esp_err_t dvd_pgc_key(dvd_disc_t *disc, dvd_pgc_t *p);
 
 /**
  * Load a PGC: first play (pgcn ignored), a menu PGC of the VMG or of title set @p vts (pgcn: number in the

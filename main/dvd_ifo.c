@@ -32,13 +32,33 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "disc_fs.h"
 #include "dvd_ifo.h"
 
 static const char *TAG = "dvd";
 
 #define IFO_MAX_BYTES (2 * 1024 * 1024)
-#define IFO_CACHE_MAX (2 * 1024 * 1024)   /* title set IFOs kept from opening the disc */
+#define IFO_CACHE_MAX (4 * 1024 * 1024)   /* title set IFOs kept (57 titles / 32 title sets: 608 KB) */
+#define IFO_MAX_SECTORS 1024
+
+/* The IFO cache is used by the VM (video command task), the background loader, the web API and disc open */
+static SemaphoreHandle_t s_lock;
+
+static void lock(void)
+{
+    if (!s_lock) {
+        static StaticSemaphore_t buf;
+        s_lock = xSemaphoreCreateRecursiveMutexStatic(&buf); /* first use: disc open, before any concurrency */
+    }
+    xSemaphoreTakeRecursive(s_lock, portMAX_DELAY);
+}
+
+static void unlock(void)
+{
+    xSemaphoreGiveRecursive(s_lock);
+}
 
 static inline uint16_t be16(const uint8_t *p)
 {
@@ -122,12 +142,60 @@ static ifo_t vts_ifo(const dvd_disc_t *d, int vts)
 /** Make sure title set @p vts's IFO is cached. They are all read when the disc is opened (up to IFO_CACHE_MAX):
  *  the VM needs them while a video plays, when the reader holds the file system. Otherwise it is read now, if the
  *  file system is free within a second (@p fs: already held). */
+static void title_durations(dvd_disc_t *disc, int vts);
+
+/** Read a title set IFO by sector (no file system: the video reader may hold it). Its length is in its header. */
+static esp_err_t vts_read_raw(dvd_disc_t *disc, int vts)
+{
+    atapi_host_device_handle_t dev = disc_fs_device();
+    uint32_t lba = disc->vts_sector[vts];
+    if (!dev || !lba || !disc_fs_mounted()) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    uint8_t *b = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+    if (!b) {
+        return ESP_ERR_NO_MEM;
+    }
+    esp_err_t err = atapi_host_read_data(dev, lba, 1, b);
+    uint32_t n = 0;
+    if (err == ESP_OK && memcmp(b, "DVDVIDEO-VTS", 12) == 0) {
+        n = be32(b + 0x1C) + 1; /* last sector of the VTSI */
+    }
+    heap_caps_free(b);
+    if (err != ESP_OK || n < 2 || n > IFO_MAX_SECTORS) {
+        return err != ESP_OK ? err : ESP_ERR_INVALID_RESPONSE;
+    }
+    uint8_t *ifo = heap_caps_malloc(n * 2048, MALLOC_CAP_SPIRAM);
+    if (!ifo) {
+        return ESP_ERR_NO_MEM;
+    }
+    for (uint32_t i = 0; err == ESP_OK && i < n; i += 32) {
+        uint32_t c = n - i < 32 ? n - i : 32;
+        err = atapi_host_read_data(dev, lba + i, c, ifo + i * 2048);
+    }
+    if (err != ESP_OK) {
+        heap_caps_free(ifo);
+        return err;
+    }
+    disc->vts[vts] = ifo;
+    disc->vts_len[vts] = n * 2048;
+    disc->vts_lba[vts] = lba;
+    return ESP_OK;
+}
+
 static esp_err_t vts_load(dvd_disc_t *disc, int vts, atapi_fs_handle_t fs)
 {
     if (vts < 1 || vts > DVD_MAX_VTS) {
         return ESP_ERR_INVALID_ARG;
     }
     if (disc->vts[vts]) {
+        return ESP_OK;
+    }
+    esp_err_t raw = vts_read_raw(disc, vts);
+    if (raw == ESP_OK) {
+        disc->cache_bytes += disc->vts_len[vts];
+        disc->vts_loaded++;
+        title_durations(disc, vts);
         return ESP_OK;
     }
     bool got = false;
@@ -152,6 +220,8 @@ static esp_err_t vts_load(dvd_disc_t *disc, int vts, atapi_fs_handle_t fs)
     }
     if (err == ESP_OK) {
         disc->cache_bytes += disc->vts_len[vts];
+        disc->vts_loaded++;
+        title_durations(disc, vts);
     }
     return err;
 }
@@ -388,7 +458,110 @@ static void title_extras(dvd_disc_t *disc, const ifo_t *vts, dvd_pgc_t *t)
     }
 }
 
+/** Durations of the titles of title set @p vts (its IFO is cached): the PGC of each title's first chapter */
+static void title_durations(dvd_disc_t *disc, int vts)
+{
+    static uint16_t pgcns[DVD_MAX_CHAPTERS], pgns[DVD_MAX_CHAPTERS];
+    ifo_t v = vts_ifo(disc, vts);
+    const uint8_t *ph = at(&v, 0xCC, 4);
+    for (int i = 0; ph && i < disc->n_titles; i++) {
+        dvd_title_info_t *ti = &disc->titles[i];
+        int n = 0;
+        size_t pgc;
+        if (ti->vts == vts && vts_title_ptts(&v, ti->vts_ttn, pgcns, pgns, &n) == ESP_OK &&
+            pgcit_entry(&v, (size_t)be32(ph) * 2048, pgcns[0], &pgc, NULL) == ESP_OK) {
+            ti->duration_ms = bcd_time_ms(v.data + pgc + 4);
+        }
+    }
+    disc->info_gen++;
+}
+
+/** CSS key of a VOB set of title set @p vts (cached IFO) or of the VMG menus (vts 0): fetched once */
+static void css_key(dvd_disc_t *disc, int vts, bool menu)
+{
+    atapi_host_device_handle_t dev = disc_fs_device();
+    if (!disc->css.ok || !dev) {
+        return;
+    }
+    if (vts == 0) {
+        if (!(disc->key_known[0] & 2) && be32(disc->vmg + 0xC0)) {
+            dvd_css_title_key(dev, &disc->css, disc->vmg_lba + be32(disc->vmg + 0xC0), disc->key_vmgm);
+        }
+        disc->key_known[0] |= 2;
+        return;
+    }
+    uint8_t bit = menu ? 2 : 1;
+    if ((disc->key_known[vts] & bit) || !disc->vts[vts]) {
+        return;
+    }
+    uint32_t off = be32(disc->vts[vts] + (menu ? 0xC0 : 0xC4));
+    if (off) {
+        dvd_css_title_key(dev, &disc->css, disc->vts_lba[vts] + off, menu ? disc->key_vtsm[vts] : disc->key_tt[vts]);
+    }
+    disc->key_known[vts] |= bit;
+}
+
+static void set_pgc_key(dvd_disc_t *disc, dvd_pgc_t *t)
+{
+    int vts = t->domain == DVD_DOM_TT || t->domain == DVD_DOM_VTSM ? t->vts : 0;
+    bool menu = t->domain != DVD_DOM_TT;
+    const uint8_t *k = t->domain == DVD_DOM_TT ? disc->key_tt[vts] : t->domain == DVD_DOM_VTSM ? disc->key_vtsm[vts] :
+                       disc->key_vmgm;
+    t->key_pending = disc->css.ok && !(disc->key_known[vts] & (menu ? 2 : 1));
+    memcpy(t->key, k, DVD_KEY_SIZE);
+    t->scrambled = k[0] | k[1] | k[2] | k[3] | k[4];
+}
+
+esp_err_t dvd_pgc_key(dvd_disc_t *disc, dvd_pgc_t *p)
+{
+    if (!p->key_pending) {
+        return ESP_OK;
+    }
+    lock();
+    int vts = p->domain == DVD_DOM_TT || p->domain == DVD_DOM_VTSM ? p->vts : 0;
+    css_key(disc, vts, p->domain != DVD_DOM_TT);
+    set_pgc_key(disc, p);
+    p->key_pending = false;
+    unlock();
+    ESP_LOGI(TAG, "CSS key for %s %d: %s", p->domain == DVD_DOM_TT ? "titles of VTS" : "menus of VTS", vts,
+             p->scrambled ? "scrambled" : "not scrambled");
+    return ESP_OK;
+}
+
+bool dvd_load_next(dvd_disc_t *disc)
+{
+    lock();
+    int v = 1;
+    while (v <= disc->n_vts && v <= DVD_MAX_VTS && disc->vts_tried[v]) {
+        v++;
+    }
+    bool more = v <= disc->n_vts && v <= DVD_MAX_VTS;
+    if (more) {
+        disc->vts_tried[v] = true;
+        if (disc->cache_bytes < IFO_CACHE_MAX && vts_load(disc, v, NULL) == ESP_OK) {
+            css_key(disc, v, true);
+            css_key(disc, v, false);
+        }
+        if (v == disc->n_vts) {
+            ESP_LOGI(TAG, "All %d title sets loaded (%d IFOs cached, %u KB)", disc->n_vts, disc->vts_loaded,
+                     (unsigned)(disc->cache_bytes / 1024));
+        }
+    }
+    unlock();
+    return more;
+}
+
+static esp_err_t pgc_load_locked(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn, dvd_pgc_t *t);
+
 esp_err_t dvd_pgc_load(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn, dvd_pgc_t *t)
+{
+    lock();
+    esp_err_t err = pgc_load_locked(disc, domain, vts, pgcn, t);
+    unlock();
+    return err;
+}
+
+static esp_err_t pgc_load_locked(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn, dvd_pgc_t *t)
 {
     memset(t, 0, sizeof(*t));
     t->domain = domain;
@@ -434,10 +607,7 @@ esp_err_t dvd_pgc_load(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn,
         }
     }
     if (err == ESP_OK && disc->css.ok) {
-        const uint8_t *k = domain == DVD_DOM_TT ? disc->key_tt[vts] : domain == DVD_DOM_VTSM ? disc->key_vtsm[vts] :
-                           disc->key_vmgm;
-        memcpy(t->key, k, DVD_KEY_SIZE);
-        t->scrambled = k[0] | k[1] | k[2] | k[3] | k[4];
+        set_pgc_key(disc, t);
     }
     if (err == ESP_OK) {
         static const char *const dom[] = {"FP", "VMGM", "VTSM", "TT"};
@@ -449,7 +619,17 @@ esp_err_t dvd_pgc_load(dvd_disc_t *disc, dvd_domain_t domain, int vts, int pgcn,
     return err;
 }
 
+static esp_err_t menu_pgcn_locked(dvd_disc_t *disc, dvd_domain_t domain, int vts, int menu, int *pgcn);
+
 esp_err_t dvd_menu_pgcn(dvd_disc_t *disc, dvd_domain_t domain, int vts, int menu, int *pgcn)
+{
+    lock();
+    esp_err_t err = menu_pgcn_locked(disc, domain, vts, menu, pgcn);
+    unlock();
+    return err;
+}
+
+static esp_err_t menu_pgcn_locked(dvd_disc_t *disc, dvd_domain_t domain, int vts, int menu, int *pgcn)
 {
     ifo_t ifo;
     size_t ptr;
@@ -479,7 +659,17 @@ esp_err_t dvd_menu_pgcn(dvd_disc_t *disc, dvd_domain_t domain, int vts, int menu
     return ESP_ERR_NOT_FOUND;
 }
 
+static esp_err_t ptt_locked(dvd_disc_t *disc, int title, int chapter, int *vts, int *pgcn, int *pgn);
+
 esp_err_t dvd_ptt(dvd_disc_t *disc, int title, int chapter, int *vts, int *pgcn, int *pgn)
+{
+    lock();
+    esp_err_t err = ptt_locked(disc, title, chapter, vts, pgcn, pgn);
+    unlock();
+    return err;
+}
+
+static esp_err_t ptt_locked(dvd_disc_t *disc, int title, int chapter, int *vts, int *pgcn, int *pgn)
 {
     static uint16_t pgcns[DVD_MAX_CHAPTERS], pgns[DVD_MAX_CHAPTERS];
     ESP_RETURN_ON_FALSE(title >= 1 && title <= disc->n_titles, ESP_ERR_INVALID_ARG, TAG, "title %d", title);
@@ -509,16 +699,26 @@ int dvd_vts_title(const dvd_disc_t *disc, int vts, int vts_ttn)
 
 void dvd_close(dvd_disc_t *disc)
 {
+    lock();
     heap_caps_free(disc->vmg);
     disc->vmg = NULL;
     for (int i = 0; i <= DVD_MAX_VTS; i++) {
         vts_drop(disc, i);
     }
+    unlock();
 }
 
-static void css_keys(dvd_disc_t *disc);
+static esp_err_t open_locked(atapi_fs_handle_t fs, dvd_disc_t *disc);
 
 esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc)
+{
+    lock();
+    esp_err_t err = open_locked(fs, disc);
+    unlock();
+    return err;
+}
+
+static esp_err_t open_locked(atapi_fs_handle_t fs, dvd_disc_t *disc)
 {
     dvd_close(disc);
     memset(disc, 0, sizeof(*disc));
@@ -545,78 +745,27 @@ esp_err_t dvd_open(atapi_fs_handle_t fs, dvd_disc_t *disc)
         ti->chapters = be16(e + 2);
         ti->vts = e[6];
         ti->vts_ttn = e[7];
+        if (ti->vts >= 1 && ti->vts <= DVD_MAX_VTS) {
+            /* the title set's first sector (its IFO), relative to the VMG's first sector */
+            disc->vts_sector[ti->vts] = disc->vmg_lba + be32(e + 8);
+        }
     }
+    disc->n_vts = be16(vmg.data + 0x3E);
     if (err != ESP_OK) {
         dvd_close(disc);
         return err;
     }
 
-    /* durations: the PGC of each title's first chapter */
-    static uint16_t pgcns[DVD_MAX_CHAPTERS], pgns[DVD_MAX_CHAPTERS];
-    for (int i = 0; i < disc->n_titles; i++) {
-        dvd_title_info_t *ti = &disc->titles[i];
-        if (vts_load(disc, ti->vts, fs) != ESP_OK) {
-            continue;
-        }
-        ifo_t v = vts_ifo(disc, ti->vts);
-        int n = 0;
-        size_t pgc;
-        const uint8_t *ph = at(&v, 0xCC, 4);
-        if (ph && vts_title_ptts(&v, ti->vts_ttn, pgcns, pgns, &n) == ESP_OK &&
-            pgcit_entry(&v, (size_t)be32(ph) * 2048, pgcns[0], &pgc, NULL) == ESP_OK) {
-            ti->duration_ms = bcd_time_ms(v.data + pgc + 4);
-        }
-        if (disc->cache_bytes > IFO_CACHE_MAX) {
-            vts_drop(disc, ti->vts);
-        }
-    }
-    /* title sets no title refers to (menus only) */
-    int n_vts = be16(vmg.data + 0x3E);
-    for (int i = 1; i <= n_vts && i <= DVD_MAX_VTS && disc->cache_bytes < IFO_CACHE_MAX; i++) {
-        vts_load(disc, i, fs);
-    }
-    int cached = 0;
-    for (int i = 1; i <= DVD_MAX_VTS; i++) {
-        cached += disc->vts[i] != NULL;
-    }
-    css_keys(disc);
-    ESP_LOGI(TAG, "DVD \"%s\": %d titles, %d title sets (%d IFOs cached, %u KB), first play PGC %s", disc->label,
-             disc->n_titles, n_vts, cached, (unsigned)(disc->cache_bytes / 1024), be32(vmg.data + 0x84) ? "yes" : "no");
-    return ESP_OK;
-}
-
-/** CSS: authenticate and read the title key of every VOB set (each key needs a new authentication: done here,
- *  before playback, while the file system is held anyway) */
-static void css_keys(dvd_disc_t *disc)
-{
+    /* the rest is loaded in the background (dvd_load_next) or when needed */
     atapi_host_device_handle_t dev = disc_fs_device();
-    if (!dev || dvd_css_open(dev, &disc->css) != ESP_OK || !disc->css.ok) {
-        if (disc->css.css) {
-            ESP_LOGW(TAG, "CSS disc without keys: scrambled sectors can't be played");
-        }
-        return;
+    if (dev && dvd_css_open(dev, &disc->css) == ESP_OK && disc->css.ok) {
+        css_key(disc, 0, true); /* VMG menus: first play usually starts there */
+    } else if (disc->css.css) {
+        ESP_LOGW(TAG, "CSS disc without keys: scrambled sectors can't be played");
     }
-    int keys = 0, scrambled = 0;
-    const uint8_t zero[DVD_KEY_SIZE] = {0};
-    if (be32(disc->vmg + 0xC0)) {
-        keys++;
-        dvd_css_title_key(dev, &disc->css, disc->vmg_lba + be32(disc->vmg + 0xC0), disc->key_vmgm);
-        scrambled += memcmp(disc->key_vmgm, zero, DVD_KEY_SIZE) != 0;
-    }
-    for (int v = 1; v <= DVD_MAX_VTS; v++) {
-        if (!disc->vts[v]) {
-            continue;
-        }
-        if (be32(disc->vts[v] + 0xC0)) {
-            keys++;
-            dvd_css_title_key(dev, &disc->css, disc->vts_lba[v] + be32(disc->vts[v] + 0xC0), disc->key_vtsm[v]);
-            scrambled += memcmp(disc->key_vtsm[v], zero, DVD_KEY_SIZE) != 0;
-        }
-        keys++;
-        dvd_css_title_key(dev, &disc->css, disc->vts_lba[v] + be32(disc->vts[v] + 0xC4), disc->key_tt[v]);
-        scrambled += memcmp(disc->key_tt[v], zero, DVD_KEY_SIZE) != 0;
-    }
-    ESP_LOGI(TAG, "CSS: %d title keys read, %d VOB sets scrambled", keys, scrambled);
+    ESP_LOGI(TAG, "DVD \"%s\": %d titles, %d title sets, first play PGC %s%s", disc->label, disc->n_titles,
+             disc->n_vts, be32(vmg.data + 0x84) ? "yes" : "no", disc->css.css ? ", CSS" : "");
+    return ESP_OK;
 }
 
 void dvd_title_seek(const dvd_pgc_t *t, uint32_t ms, int *cell, uint32_t *lba)

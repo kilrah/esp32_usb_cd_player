@@ -9,6 +9,9 @@
 #include "esp_http_server.h"
 #include "dvd_ifo.h"
 
+/** At boot, before the USB host and the network: creates the decoder tasks (their stacks need DMA-capable RAM) */
+void video_init(void);
+
 esp_err_t video_start(const char *path, bool fast);
 void video_stop(void);
 esp_err_t video_handler(httpd_req_t *req);

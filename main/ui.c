@@ -386,7 +386,15 @@ esp_err_t ui_init(void)
 {
     load_backlight();
     lv_display_t *disp = NULL;
-    ESP_RETURN_ON_ERROR(board_display_init(&disp), TAG, "display");
+#if CONFIG_LV_USE_CUSTOM_MALLOC
+    extern void lv_mem_prefer_internal(bool on);
+    lv_mem_prefer_internal(true); /* the display object: the panel's interrupt uses it (main/lv_mem_psram.c) */
+#endif
+    esp_err_t derr = board_display_init(&disp);
+#if CONFIG_LV_USE_CUSTOM_MALLOC
+    lv_mem_prefer_internal(false);
+#endif
+    ESP_RETURN_ON_ERROR(derr, TAG, "display");
     if (lvgl_port_lock(0)) {
         build_screen();
 #if BOARD_HAS_TOUCH

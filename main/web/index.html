@@ -509,7 +509,7 @@ function renderDvd(d) {
   $("dvd-remote").hidden = !(d.active && d.menu && d.buttons > 0);
   $("dvd-resume-btn").disabled = !(d.active && d.menu && d.resume);
   $("dvd-menu-btn").disabled = !d.active;
-  const key = `${d.label}/${d.titles}`;
+  const key = `${d.label}/${d.titles}/${d.info}`; /* durations arrive as the title sets are loaded */
   if (key !== dvdKey) { dvdKey = key; loadDvdTitles(); }
   document.querySelectorAll("#dvd-titles li").forEach(li => li.classList.toggle("current", title && +li.dataset.n === d.title));
 }
@@ -528,7 +528,8 @@ async function loadDvdTitles() {
     const sub = document.createElement("span"); sub.className = "sub";
     sub.textContent = `${t.chapters} chapter${t.chapters === 1 ? "" : "s"}` + (t.angles > 1 ? `, ${t.angles} angles` : "");
     name.append(sub);
-    const len = document.createElement("span"); len.className = "len"; len.textContent = hmmss(Math.round(t.duration_ms / 1000));
+    const len = document.createElement("span"); len.className = "len";
+    len.textContent = t.duration_ms ? hmmss(Math.round(t.duration_ms / 1000)) : "–"; /* not loaded yet */
     li.append(n, name, len);
     li.onclick = () => cmd("dvd_title", t.n);
     return li;

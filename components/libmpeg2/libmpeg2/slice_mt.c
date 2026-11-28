@@ -10,7 +10,8 @@
  * worker: the picture is complete before libmpeg2 reports it.
  *
  * Only without a convert hook (it must see the macroblock rows in order): with one, slices are decoded in place.
- * The worker's stack holds the PIE IDCT's scratch data: DMA-capable internal RAM (PIE can't store to LP SRAM).
+ * The worker's stack holds the PIE IDCT's scratch data: PSRAM (PIE can't store to LP SRAM, which a plain internal
+ * allocation may return; PSRAM is fine and as fast here, and DMA-capable internal RAM is short).
  *
  * Part of libmpeg2 here, GPL-2.0-or-later.
  */
@@ -127,7 +128,7 @@ int mpeg2_mt_init (int core, int priority)
 	xQueueSend (T.free_slots, &p, 0);
     }
     if (xTaskCreatePinnedToCoreWithCaps (worker, "vdec2", 4096, /* ~0.8 KB used */ NULL, priority, NULL, core,
-					 MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT) != pdPASS)
+					 MALLOC_CAP_SPIRAM) != pdPASS)
 	return -1;
     return 0;
 }

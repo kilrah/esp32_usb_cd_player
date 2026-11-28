@@ -23,7 +23,7 @@ set(ui_reqs "")
 set(fonts "")
 if(has_display)
     set(fonts "fonts/font_text_14.c" "fonts/font_text_20.c" "fonts/font_text_28.c" "fonts/font_text_40.c")
-    set(ui_srcs "ui.c" "ui_menu.c" "ui_layout_small.c" "ui_layout_large.c" ${fonts})
+    set(ui_srcs "ui.c" "ui_menu.c" "ui_layout_small.c" "ui_layout_large.c" "lv_mem_psram.c" ${fonts})
     set(ui_reqs esp_lvgl_port lvgl)
 endif()
 
@@ -45,4 +45,9 @@ endif()
 if(video_srcs)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE HAVE_DVD_VIDEO=1)
     set_source_files_properties(video.c PROPERTIES COMPILE_OPTIONS "-O2")
+endif()
+
+# LVGL's allocator in main/lv_mem_psram.c (P4): lvgl's library is linked after main's, so pull the object in up front
+if(CONFIG_LV_USE_CUSTOM_MALLOC AND has_display)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_malloc_core")
 endif()

@@ -148,6 +148,73 @@ static void print_help(void)
 }
 
 /** Heap summary and every task's stack: where it lives and how much of it was never used */
+/* 'D': DMA-capable internal RAM in detail (the USB host, Ethernet and ESP-Hosted need it; it fragments): IDF's
+ * per-region summary, then the used blocks grouped by size (many of one size point at their owner) and the free
+ * blocks. Collected during the walk, printed after it (no printing or allocation in the callback). */
+#define DMA_SIZES 48
+static struct {
+    uint32_t size[DMA_SIZES], count[DMA_SIZES];
+    int n_sizes;
+    uint32_t free_size[DMA_SIZES];
+    int n_free;
+    uint32_t used_total, other;
+} s_dma;
+
+static bool dma_walk_cb(walker_heap_into_t heap, walker_block_info_t b, void *arg)
+{
+    if (!b.used) {
+        if (s_dma.n_free < DMA_SIZES) {
+            s_dma.free_size[s_dma.n_free++] = b.size;
+        }
+        return true;
+    }
+    s_dma.used_total += b.size;
+    for (int i = 0; i < s_dma.n_sizes; i++) {
+        if (s_dma.size[i] == b.size) {
+            s_dma.count[i]++;
+            return true;
+        }
+    }
+    if (s_dma.n_sizes < DMA_SIZES) {
+        s_dma.size[s_dma.n_sizes] = b.size;
+        s_dma.count[s_dma.n_sizes++] = 1;
+    } else {
+        s_dma.other += b.size;
+    }
+    return true;
+}
+
+static void print_dma(void)
+{
+    heap_caps_print_heap_info(MALLOC_CAP_DMA);
+    memset(&s_dma, 0, sizeof(s_dma));
+    heap_caps_walk(MALLOC_CAP_DMA, dma_walk_cb, NULL);
+    printf("DMA used %u bytes in blocks by size (size x count = total), largest totals first:\n",
+           (unsigned)s_dma.used_total);
+    for (int k = 0; k < s_dma.n_sizes; k++) { /* selection by total, printed largest first */
+        int best = -1;
+        for (int i = 0; i < s_dma.n_sizes; i++) {
+            if (s_dma.count[i] && (best < 0 || s_dma.size[i] * s_dma.count[i] > s_dma.size[best] * s_dma.count[best])) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        printf("  %6u x %3u = %6u\n", (unsigned)s_dma.size[best], (unsigned)s_dma.count[best],
+               (unsigned)(s_dma.size[best] * s_dma.count[best]));
+        s_dma.count[best] = 0;
+    }
+    if (s_dma.other) {
+        printf("  other sizes: %u\n", (unsigned)s_dma.other);
+    }
+    printf("DMA free blocks:");
+    for (int i = 0; i < s_dma.n_free; i++) {
+        printf(" %u", (unsigned)s_dma.free_size[i]);
+    }
+    printf("\n");
+}
+
 static void print_memory(void)
 {
     printf("HEAP internal free=%u min=%u largest=%u, dma free=%u largest=%u, psram free=%u\n",
@@ -297,6 +364,7 @@ static void console_task(void *arg)
         case 'w': net_print_info(); meta_print_info(); number = -1; continue;
         case 'M': meta_refresh(); number = -1; continue;
         case 'm': print_memory(); number = -1; continue;
+        case 'D': print_dma(); number = -1; continue;
         case 'E': player_force_deemphasis(!player_deemphasis_forced()); break;
         case 'P':
             printf("Admin password %s\n", auth_set_password("") == ESP_OK ? "cleared" : "NOT cleared (NVS error)");
@@ -537,6 +605,9 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     ota_log_boot_info();
+#if HAVE_DVD_VIDEO
+    video_init(); /* first: its tasks' stacks need DMA-capable internal RAM, which fragments later */
+#endif
     storage_init(); /* not fatal: the player works without the cache */
 
     ESP_ERROR_CHECK(player_init());
