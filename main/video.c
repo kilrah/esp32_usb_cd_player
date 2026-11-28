@@ -228,7 +228,15 @@ static void feed_audio(const uint8_t *buf, uint32_t len)
             if (o + 6 + plen > PACK) {
                 break;
             }
-            if (p[o + 3] == 0xBD) {
+            if (p[o + 3] == sub && (sub & 0xF8) == 0xC0) {
+                /* MPEG audio: a PES stream of its own, the payload follows the PES header */
+                uint32_t h = o + 9 + p[o + 8];
+                if (h < o + 6 + plen) {
+                    uint32_t pts = 0;
+                    bool has_pts = pes_pts(p + o, plen, &pts);
+                    dvd_audio_feed(p + h, o + 6 + plen - h, has_pts, pts);
+                }
+            } else if (p[o + 3] == 0xBD) {
                 /* private stream 1: sub-stream id, then for AC-3: frame count, first access unit (2 bytes) */
                 uint32_t h = o + 9 + p[o + 8];
                 if (h + 4 <= o + 6 + plen && p[h] == sub) {
@@ -1207,8 +1215,11 @@ static void start_audio(const dvd_pgc_t *t)
         dvd_audio_stop(true); /* no sound (keeps the 48 kHz rate) */
         return;
     }
+    int n = (t->audio_ctl[s] >> 8) & 7; /* the stream's number in the VOBs */
     if (t->audio[s].coding == 0) {
-        dvd_audio_start(0x80 + ((t->audio_ctl[s] >> 8) & 7)); /* AC-3 */
+        dvd_audio_start(0x80 + n, DVD_AUDIO_AC3);
+    } else if (t->audio[s].coding == 2 || t->audio[s].coding == 3) {
+        dvd_audio_start(0xC0 + n, DVD_AUDIO_MPEG); /* MPEG-1, or MPEG-2 ext.: its MPEG-1 compatible stereo */
     } else {
         dvd_audio_stop(true);
         ESP_LOGW(TAG, "Audio coding %u not supported yet", t->audio[s].coding);

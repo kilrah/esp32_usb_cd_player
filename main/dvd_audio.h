@@ -1,5 +1,6 @@
 /*
- * DVD audio (DVD video experiment): AC-3 with liba52 (GPL), downmixed to stereo, to the I2S DAC at 48 kHz.
+ * DVD audio (DVD video experiment): AC-3 with liba52 (GPL), downmixed to stereo, or MPEG audio with minimp3, to the
+ * I2S DAC at 48 kHz.
  * Also the playback clock: video follows the audio.
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
@@ -12,8 +13,13 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-/** Start a stream (sub-stream id of private stream 1: 0x80-0x87 AC-3); clears what was buffered */
-esp_err_t dvd_audio_start(uint8_t substream);
+typedef enum {
+    DVD_AUDIO_AC3,      /* in private stream 1, sub-stream id 0x80-0x87 */
+    DVD_AUDIO_MPEG,     /* MPEG-1/2 audio: its own PES stream, id 0xC0-0xC7 */
+} dvd_audio_codec_t;
+
+/** Start a stream (AC-3: sub-stream id; MPEG: PES stream id); clears what was buffered */
+esp_err_t dvd_audio_start(uint8_t stream, dvd_audio_codec_t codec);
 
 /** Stop: output stops, buffered data is dropped */
 void dvd_audio_stop(bool keep_rate);
@@ -32,5 +38,5 @@ bool dvd_audio_clock(uint32_t *pts);
 /** Frames decoded, writes that found the DMA queue empty, average decode time (us), bytes buffered */
 void dvd_audio_stats(uint32_t *frames, uint32_t *starved, uint32_t *us_decode_avg, uint32_t *buffered);
 
-/** Selected sub-stream, 0 if none */
+/** Selected stream (as given to dvd_audio_start), 0 if none */
 uint8_t dvd_audio_substream(void);

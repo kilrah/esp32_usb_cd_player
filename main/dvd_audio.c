@@ -1,11 +1,12 @@
 /*
- * DVD audio (DVD video experiment): AC-3 with liba52 (GPL), downmixed to stereo, to the I2S DAC at 48 kHz.
+ * DVD audio (DVD video experiment): AC-3 with liba52 (GPL), downmixed to stereo, or MPEG audio (Layer I/II/III)
+ * with minimp3 (CC0), to the I2S DAC at the stream's rate (48 kHz on DVD).
  *
- * The demux (video decoder task) copies the selected stream into a byte ring, with the PES PTS of each packet as a
- * marker at its position. The audio task (core 0) finds AC-3 frames (sync word 0x0B77), decodes them (6 blocks of
- * 256 samples) and writes them to I2S, which blocks at the DMA's pace. A frame takes the PTS of the first marker at
- * or before its start that no earlier frame used (a PES PTS belongs to the first frame starting in the packet);
- * others continue from the previous frame (+ 32 ms).
+ * The demux (video reader task) copies the selected stream into a byte ring, with the PES PTS of each packet as a
+ * marker at its position. The audio task (core 0) finds the frames (AC-3: sync word 0x0B77, 1536 samples; MPEG:
+ * 12-bit sync, 1152 samples for Layer II), decodes them and writes them to I2S, which blocks at the DMA's pace. A
+ * frame takes the PTS of the first marker at or before its start that no earlier frame used (a PES PTS belongs to
+ * the first frame starting in the packet); others continue from the previous frame.
  *
  * Clock: when a write returns, the DMA queue (8 x 512 frames) is about full, so the DAC is 4096 samples behind the
  * end of the frame just written. Between writes the clock is interpolated with esp_timer.
@@ -22,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "a52.h"
+#include "minimp3.h"
 #include "audio_out.h"
 #include "player.h"
 #include "dvd_audio.h"
@@ -31,11 +33,10 @@ static const char *TAG = "dvd_audio";
 #define RATE         48000
 #define RING_SIZE    (256 * 1024)   /* 5 s at 448 kbit/s */
 #define N_MARKS      128
-#define FRAME_SAMPLES 1536
-#define FRAME_TICKS  (FRAME_SAMPLES * 90000 / RATE)   /* 2880 */
-#define DMA_SAMPLES  (8 * 512)                         /* audio_out's DMA queue */
-#define DMA_TICKS    (DMA_SAMPLES * 90000 / RATE)
+#define FRAME_SAMPLES 1536          /* the largest frame (AC-3); MPEG: 1152 at most */
+#define DMA_SAMPLES  (8 * 512)      /* audio_out's DMA queue */
 #define MAX_FRAME    3840
+#define HDR_BYTES    7              /* enough of a frame to know its length (AC-3: 7, MPEG: 4) */
 
 static struct {
     uint8_t *ring;
@@ -46,9 +47,12 @@ static struct {
     volatile uint32_t mw, mr;
     volatile bool active, go, paused, idle;
     volatile uint8_t sub;
+    dvd_audio_codec_t codec;
+    int rate;                       /* output sample rate (the stream's) */
+    mp3dec_t *mp3;
     uint32_t go_pts;
     bool started;
-    uint32_t last_pts;
+    uint32_t last_pts, last_ticks;
     volatile uint32_t clock_pts;
     volatile int64_t clock_us;
     volatile bool clock_valid;
@@ -108,6 +112,52 @@ static int16_t clip16(float v)
     return v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int16_t)lrintf(v);
 }
 
+/** Frame length and sample count of an MPEG audio frame header (0: not a header) */
+static int mpeg_frame(const uint8_t *h, int *samples, int *rate)
+{
+    static const uint16_t kbps[2][3][15] = {
+        { /* MPEG-1: Layer I, II, III */
+            {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448},
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384},
+            {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},
+        },
+        { /* MPEG-2 / 2.5 */
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256},
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},
+        },
+    };
+    static const uint16_t rates[3] = {44100, 48000, 32000};
+    if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) {
+        return 0;
+    }
+    int ver = (h[1] >> 3) & 3, layer = 4 - ((h[1] >> 1) & 3), br = h[2] >> 4, sr = (h[2] >> 2) & 3;
+    int pad = (h[2] >> 1) & 1;
+    if (ver == 1 || layer == 4 || br == 0 || br == 15 || sr == 3) {
+        return 0; /* reserved values; free format isn't supported */
+    }
+    bool mpeg1 = ver == 3;
+    *rate = rates[sr] >> (mpeg1 ? 0 : ver == 2 ? 1 : 2);
+    int bitrate = kbps[mpeg1 ? 0 : 1][layer - 1][br] * 1000;
+    if (layer == 1) {
+        *samples = 384;
+        return (12 * bitrate / *rate + pad) * 4;
+    }
+    *samples = (layer == 3 && !mpeg1) ? 576 : 1152;
+    return (layer == 3 && !mpeg1 ? 72 : 144) * bitrate / *rate + pad;
+}
+
+/** Length and samples of the frame starting with @p h in the stream's coding (0: no frame starts there) */
+static int frame_info(const uint8_t *h, int *samples, int *rate)
+{
+    if (A.codec == DVD_AUDIO_MPEG) {
+        return mpeg_frame(h, samples, rate);
+    }
+    int flags, bitrate;
+    *samples = FRAME_SAMPLES;
+    return (h[0] == 0x0B && h[1] == 0x77) ? a52_syncinfo((uint8_t *)h, &flags, rate, &bitrate) : 0;
+}
+
 static void write_silence(uint32_t samples)
 {
     memset(A.out, 0, sizeof(A.out));
@@ -116,6 +166,29 @@ static void write_silence(uint32_t samples)
         audio_out_write(A.out, n * 4, portMAX_DELAY);
         samples -= n;
     }
+}
+
+/** Decode one MPEG audio frame of @p len bytes into A.out (stereo, volume applied); false if it's corrupt */
+static bool decode_mpeg(int len, int volume)
+{
+    mp3dec_frame_info_t info;
+    int n = mp3dec_decode_frame(A.mp3, A.frame, len, A.out, &info); /* 16-bit, interleaved */
+    if (n <= 0 || n > FRAME_SAMPLES) {
+        return false;
+    }
+    const int32_t g = volume * volume; /* the player's volume curve, / 10000 */
+    if (info.channels == 1) {
+        for (int i = n - 1; i >= 0; i--) { /* in place, from the end: mono -> both channels */
+            int16_t v = (int32_t)A.out[i] * g / 10000;
+            A.out[2 * i] = v;
+            A.out[2 * i + 1] = v;
+        }
+    } else {
+        for (int i = 0; i < 2 * n; i++) {
+            A.out[i] = (int32_t)A.out[i] * g / 10000;
+        }
+    }
+    return true;
 }
 
 /** Decode one AC-3 frame into A.out (stereo, volume applied); false if it's corrupt */
@@ -151,15 +224,15 @@ static void audio_task(void *arg)
             continue;
         }
         A.idle = false;
-        if (avail() < 7) {
+        if (avail() < HDR_BYTES) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
             continue;
         }
-        uint8_t hdr[7];
-        ring_copy(hdr, A.rd, 7);
-        int flags, rate, bitrate;
-        int len = (hdr[0] == 0x0B && hdr[1] == 0x77) ? a52_syncinfo(hdr, &flags, &rate, &bitrate) : 0;
-        if (len <= 0 || len > MAX_FRAME) {
+        uint8_t hdr[HDR_BYTES];
+        ring_copy(hdr, A.rd, HDR_BYTES);
+        int samples = 0, rate = RATE;
+        int len = frame_info(hdr, &samples, &rate);
+        if (len <= 0 || len > MAX_FRAME || rate < 8000) {
             A.rd++; /* look for the next sync word */
             A.resyncs++;
             continue;
@@ -172,9 +245,15 @@ static void audio_task(void *arg)
         ring_copy(A.frame, start, len);
         A.rd += len;
 
+        if (rate != A.rate) {
+            audio_out_set_rate(rate);
+            A.rate = rate;
+        }
+        const uint32_t ticks = (uint32_t)samples * 90000 / rate;
+
         /* PTS: the last unused marker at or before the frame's start */
         bool marked = false;
-        uint32_t pts = A.last_pts + FRAME_TICKS;
+        uint32_t pts = A.last_pts + A.last_ticks;
         while (A.mr != A.mw && (int32_t)(A.marks[A.mr % N_MARKS].pos - start) <= 0) {
             pts = A.marks[A.mr % N_MARKS].pts;
             marked = true;
@@ -184,42 +263,50 @@ static void audio_task(void *arg)
             continue; /* no time reference yet */
         }
         A.last_pts = pts;
+        A.last_ticks = ticks;
 
         if (!A.started) {
-            if ((int32_t)(pts + FRAME_TICKS - A.go_pts) <= 0) {
+            if ((int32_t)(pts + ticks - A.go_pts) <= 0) {
                 continue; /* before the first picture */
             }
             if ((int32_t)(pts - A.go_pts) > 90 * 20) {
-                write_silence((uint32_t)(pts - A.go_pts) * (RATE / 1000) / 90); /* gap until the first frame */
+                write_silence((uint64_t)(pts - A.go_pts) * rate / 90000); /* gap until the first frame */
             }
             A.started = true;
         }
         player_status_t st;
         player_get_status(&st);
         int64_t t0 = esp_timer_get_time();
-        if (!decode_frame(st.volume)) {
-            memset(A.out, 0, sizeof(A.out)); /* keep the timing */
+        bool ok = A.codec == DVD_AUDIO_MPEG ? decode_mpeg(len, st.volume) : decode_frame(st.volume);
+        if (!ok) {
+            memset(A.out, 0, samples * 4); /* keep the timing */
         }
         int64_t t1 = esp_timer_get_time();
         A.frames++;
-        audio_out_write(A.out, sizeof(A.out), portMAX_DELAY);
+        audio_out_write(A.out, samples * 4, portMAX_DELAY);
         int64_t t2 = esp_timer_get_time();
         A.us_decode += t1 - t0;
         A.us_write += t2 - t1;
         if (A.frames > 8 && t2 - t1 < 2000) {
             A.starved++;
         }
-        A.clock_pts = pts + FRAME_TICKS - DMA_TICKS;
+        A.clock_pts = pts + ticks - (uint32_t)((uint64_t)DMA_SAMPLES * 90000 / rate);
         A.clock_us = esp_timer_get_time();
         A.clock_valid = true;
     }
 }
 
-esp_err_t dvd_audio_start(uint8_t substream)
+esp_err_t dvd_audio_start(uint8_t substream, dvd_audio_codec_t codec)
 {
     if (!A.ring) {
         A.ring = heap_caps_malloc(RING_SIZE, MALLOC_CAP_SPIRAM);
         if (!A.ring) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    if (codec == DVD_AUDIO_MPEG && !A.mp3) {
+        A.mp3 = heap_caps_malloc(sizeof(mp3dec_t), MALLOC_CAP_SPIRAM);
+        if (!A.mp3) {
             return ESP_ERR_NO_MEM;
         }
     }
@@ -231,19 +318,26 @@ esp_err_t dvd_audio_start(uint8_t substream)
     A.frames = A.resyncs = A.starved = 0;
     A.us_decode = A.us_write = 0;
     A.last_pts = 0;
+    A.last_ticks = 0;
     A.sub = substream;
+    A.codec = codec;
+    if (A.mp3) {
+        mp3dec_init(A.mp3);
+    }
     if (!A.task) {
         /* core 0 (mostly idle during video), above the display task: the DAC must never starve */
-        /* stack in PSRAM: internal RAM is short during video, and this task never writes to flash */
-        if (xTaskCreatePinnedToCoreWithCaps(audio_task, "dvd_audio", 6144, NULL, 7, &A.task, 0,
+        /* stack in PSRAM: internal RAM is short during video, and this task never writes to flash. minimp3 keeps
+         * ~17 KB of scratch data on it */
+        if (xTaskCreatePinnedToCoreWithCaps(audio_task, "dvd_audio", 6144 + 20480, NULL, 7, &A.task, 0,
                                             MALLOC_CAP_SPIRAM) != pdPASS) {
             ESP_LOGE(TAG, "No memory for the audio task");
             return ESP_ERR_NO_MEM;
         }
     }
     audio_out_set_rate(RATE);
+    A.rate = RATE;
     A.active = true;
-    ESP_LOGI(TAG, "AC-3 stream 0x%02x", substream);
+    ESP_LOGI(TAG, "%s stream 0x%02x", codec == DVD_AUDIO_MPEG ? "MPEG audio" : "AC-3", substream);
     return ESP_OK;
 }
 

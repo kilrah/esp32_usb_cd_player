@@ -17,7 +17,7 @@ with heavy content.
 | reader `vread` (0, 7) | Reads the title's cells (sector ranges from the IFO) with `atapi_host_read_data`, 64 KB chunks, 24 chunks (1.5 MB) ahead. Takes the selected audio stream out of the packs right away (so the sound always has ~1.5 s buffered) |
 | decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Stack in DMA-capable internal RAM (PIE can't store to LP SRAM) |
 | display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420, PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
-| audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) to I2S at 48 kHz; the playback clock |
+| audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) or MPEG audio frames (minimp3, CC0: [components/minimp3](../components/minimp3/README.md); Layer I/II/III, mono doubled) to I2S at the stream's rate (48 kHz); the playback clock. AC-3 is a sub-stream of private stream 1 (0x80-0x87), MPEG audio a PES stream of its own (0xC0-0xC7) |
 | `vcmd` (0, 4) | UI commands (play, seek, chapter, stop, menu keys and buttons) and the end-of-stream events, in order: runs the VM; start/stop paths share one lock (web API and UI) |
 
 - **Decode-ahead:** as many converted frames as PSRAM allows (~30 x 622 KB), pre-roll of 3/4 of the queue (~1 s)
@@ -97,6 +97,7 @@ with heavy content.
 | Heavy interlaced clip, decoder alone (C -> PIE + IRAM) | 18.1 -> 28.9 fps | ~37 ms/frame incl. conversion |
 | PPA, 720x576 YUV420 -> 990x576 RGB565 | 22.5 ms | 11.5 ms |
 | AC-3 stereo, 320 kbit/s | | 10.3 ms per 32 ms frame (core 0) |
+| MPEG-1 Layer II stereo | | 1.6 ms per 24 ms frame (core 0) |
 
 The PSRAM bandwidth is the shared limit (panel scan-out ~61 MB/s at 50 Hz, PPA, decoder, conversion). Easy content
 plays without skipping; heavy content (fast motion, high bitrate) runs the decoder at ~97 % and skips ~0.5 B
@@ -109,6 +110,6 @@ pictures per second on the V3 with the conversion on core 0.
 - VM: navigation timer (SPRM 9/10, logged), parental management, VOBU stills, highlight time windows (a button
   table holds until the next one), forced-activate buttons, menu languages other than the first / English,
   chapters spanning several PGCs.
-- MPEG audio, LPCM, DTS.
+- LPCM, DTS.
 - Deinterlacing (interlaced content is shown woven).
 - The app slot is ~96 % full: the partition table needs bigger app slots before more goes in (needs a cable flash).
