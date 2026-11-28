@@ -57,7 +57,7 @@ the component manager).
 | Non-ASCII text on screen (CD-TEXT, online album info) | Working: Latin-1 + Latin Extended-A + Cyrillic (U+0400-U+04FF) + typographic punctuation (generated fonts, `tools/font_conv.ps1`); other scripts show as `?`. A CD-TEXT disc whose text uses a non-Latin-1 code page still needs a driver-side code page mapping (see Notes) |
 | Wi-Fi (station, mDNS `cdplayer.local`, hostname settable in the web UI), firmware update over Wi-Fi (OTA) with rollback | Working: ~12 s per update (~120 KiB/s), slots alternate, new image confirms itself. Playback unaffected by Wi-Fi |
 | Ethernet (boards that have it: ESP32-S31-Function-CoreBoard-1, JC1060P470-V2), alongside Wi-Fi | Working: S31 at 1000 Mbps, JC1060P470-V2 at 100 Mbps; DHCP, web UI and OTA over Ethernet, playback unaffected |
-| Partition table: 2 × 2.5 MB OTA app slots + ~10.9 MB LittleFS at `/data` (for cached track lists / covers) | Working (album info cache in `/data/meta`). The app is ~1.6 MB |
+| Partition table: 2 × 2.75 MB OTA app slots + ~10.4 MB LittleFS at `/data` (for cached track lists / covers) | Working (album info cache in `/data/meta`). The app is ~1.6 MB |
 | Power saving: drive spin-down after 2 min without playback; backlight dimming / off (web UI *Settings > Display*) | Working |
 | Admin password for firmware upload and settings (HTTP Basic auth) | Working (optional, off by default) |
 
@@ -289,9 +289,9 @@ Dependencies (managed components): `espressif/usb` (USB Host library, external s
 | nvs | data/nvs | 0x9000 | 24 KB | Settings (volume, Wi-Fi credentials). |
 | otadata | data/ota | 0xF000 | 8 KB | Which OTA slot boots, rollback state |
 | phy_init | data/phy | 0x11000 | 4 KB | RF calibration data |
-| ota_0 | app | 0x20000 | 2.5 MB | Firmware slot A |
-| ota_1 | app | 0x2A0000 | 2.5 MB | Firmware slot B |
-| storage | data/littlefs | 0x520000 | ~10.9 MB | LittleFS mounted at `/data` (`storage.c`). Formatted automatically on first mount. Meant for cached metadata from the internet (track lists, cover art) |
+| ota_0 | app | 0x20000 | 2.75 MB | Firmware slot A |
+| ota_1 | app | 0x2E0000 | 2.75 MB | Firmware slot B |
+| storage | data/littlefs | 0x5A0000 | ~10.4 MB | LittleFS mounted at `/data` (`storage.c`). Formatted automatically on first mount. Meant for cached metadata from the internet (track lists, cover art) |
 
 ### Configuration (`sdkconfig.defaults`, `sdkconfig.defaults.esp32s3`)
 

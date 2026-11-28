@@ -17,7 +17,7 @@ CONFIG_LV_USE_CLIB_MALLOC=y
 CONFIG_LV_USE_CLIB_STRING=y
 CONFIG_LV_USE_CLIB_SPRINTF=y
 
-# Partitions: 2x 2.5 MB OTA app slots + LittleFS "storage" (partitions.csv)
+# Partitions: 2x 2.75 MB OTA app slots + LittleFS "storage" (partitions.csv)
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # An OTA image boots as "pending verify" and is rolled back on the next reset unless the app

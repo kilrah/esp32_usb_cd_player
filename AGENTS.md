@@ -20,7 +20,7 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
   a Kconfig option; console on UART0 through the on-board USB-UART bridge, COM29; see the README). The S31's
   USB-UART has auto-reset, so the agent can reset it (pulse RTS with DTR low) and cable-flash it without the user.
   esptool has no stub for the S31 and its ROM can't `erase_flash`: blank regions with `write-flash` of 0xFF files
-  (`nvs` at 0x9000, the first 64 KB of `storage` at 0x520000 is enough for LittleFS to reformat). Ethernet:
+  (`nvs` at 0x9000, the first 64 KB of `storage` at 0x5A0000 is enough for LittleFS to reformat). Ethernet:
   boards with `BOARD_HAS_ETH` provide `board_eth_init()` (S31: YT8531 RGMII, Tx clock from the APLL; P4: RMII,
   IP101GR PHY, generic driver); `net.c` treats an Ethernet address like a station connection. Board code lives in
   `components/<board>` behind a common `board.h`; screen layouts are picked by resolution (`main/ui_layout.h`), not board.
@@ -180,7 +180,10 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
   bytes, so they reach the UI as invalid UTF-8 and still show as `?` even though the fonts now have the glyphs.
   Fixing it is a change in the driver repo (clone, `override_path`, tag; see above) and needs a disc whose
   CD-TEXT is actually Cyrillic to test against; MusicBrainz-sourced album info is UTF-8 and works already.
-- The app is ~1.6 MB in a 2.5 MB OTA slot (`partitions.csv`). Don't move `nvs` (settings and Wi-Fi credentials live there).
+- The app is ~1.9 MB (S3) / ~2.5 MB (P4 with DVD video) in a 2.75 MB OTA slot (`partitions.csv`; 2.5 MB until the
+  DVD build filled it). Don't move `nvs` (settings and Wi-Fi credentials live there). A board still on the old table
+  runs OTA updates as long as the image fits 2.5 MB; a table change needs a cable flash and reformats `storage`
+  (export the album info first).
 - `sdkconfig` is generated: put settings in `sdkconfig.defaults` (target is pinned there), delete `sdkconfig` to regenerate.
 - QIO flash mode is set (since the switch from DIO a cable flash was needed once; OTA refuses flash mode changes).
   Final button GPIOs are unknown.
