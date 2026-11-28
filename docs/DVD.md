@@ -18,7 +18,7 @@ with heavy content.
 | reader `vread` (0, 7) | Reads the title's cells (sector ranges from the IFO) with `atapi_host_read_data`, 64 KB chunks, 24 chunks (1.5 MB) ahead. Takes the selected audio stream out of the packs right away (so the sound always has ~1.5 s buffered) |
 | decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Stack in DMA-capable internal RAM (PIE can't store to LP SRAM): 4 KB (~1.1 KB used), and the task stays from the first playback on. Created at every start, it once found no free block big enough in that short, fragmented RAM ("no internal RAM for the decoder task": Play did nothing) |
 | slice worker `vdec2` (0, 2) | Part of each picture's slices ([components/libmpeg2/libmpeg2/slice_mt.c](../components/libmpeg2/libmpeg2/slice_mt.c)): MPEG-2 slices are independent within a picture. The decoder gives the worker a slice while it has fewer than 2 waiting and decodes the others itself (the split follows the load; ~40 % on the worker on heavy content), the worker decodes with its own copy of the decoder state (taken at its first slice of each picture), and the decoder waits for it when the picture's slices are over (a hook in `mpeg2_parse()`), before the picture is reported. Repack mode only (the convert hook needs the rows in order). 4 KB stack in DMA-capable internal RAM, 3 x 64 KB slice slots in PSRAM |
-| display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420, PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
+| display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420 (interlaced pictures with a linear blend deinterlace, see below), PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
 | audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) or MPEG audio frames (minimp3, CC0: [components/minimp3](../components/minimp3/README.md); Layer I/II/III, mono doubled) to I2S at the stream's rate (48 kHz); the playback clock. AC-3 is a sub-stream of private stream 1 (0x80-0x87), MPEG audio a PES stream of its own (0xC0-0xC7) |
 | `vcmd` (0, 4) | UI commands (play, seek, chapter, stop, menu keys and buttons) and the end-of-stream events, in order: runs the VM; start/stop paths share one lock (web API and UI) |
 
@@ -68,6 +68,20 @@ with heavy content.
 - Tested with a DVDStyler-style disc (NTSC 16:9 menus, PAL title): first play -> title menu -> chapter menu pages
   (`LinkPGCN`) -> `JumpVTS_PTT`; menu key and resume; end of title -> `CallSS` root menu.
 
+## Deinterlacing
+
+Interlaced pictures (MPEG-2 `progressive_frame` = 0) are deinterlaced while they are repacked for the PPA, on the
+display core: each output line = 1/4 the line above + 1/2 the line + 1/4 the line below (a linear blend; the
+neighbours belong to the other field). The chroma rows (which alternate between the fields too in interlaced 4:2:0)
+are blended the same way. 4 pixels per 32-bit word, rounding down then up (no bias). The neighbour lines are in
+cache: PSRAM traffic is unchanged, it adds ~5 ms of ALU work per frame (12.6 -> 17.8 ms). Progressive pictures
+(film) are repacked as before. Not in the conversion-in-the-decoder mode (`conv=0`).
+
+Measured on 120_PALEO (all titles flagged interlaced), title 1 at 50:00, paused: a line-alternation score of the
+picture fell 92 % (74732 -> 6098); fine vertical detail gets a little softer, motion keeps a faint ghost. Core 0
+runs at ~95 % with it, but the slice worker has the lowest priority there: when the display needs more time, the
+worker finishes fewer slices and the decoder (core 1, ~26 % idle) decodes more itself. Playback stayed at 25 fps.
+
 ## CSS (scrambled discs)
 
 [main/dvd_css.c](../main/dvd_css.c), adapted from libdvdcss's `css.c` (its `csstables.h` is
@@ -112,6 +126,8 @@ allocation length is exact, as the JMicron bridge needs).
 | `GET /api/video?dump=packed\|fb` | After a stop: the last picture (PPA input) or the frame buffer |
 | `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600). Copied first: streaming the buffer itself took ~1 s while the display redrew it, so captures were stacks of bands from successive pictures (not a decoding fault) |
 | `GET /api/video?mt=0\|1` | Slices on one core / both cores (default), from the next start; the stats show `worker_busy` and `slices_on_worker` |
+| `GET /api/video?deint=0\|1` | Interlaced pictures woven / deinterlaced (default), at once (a paused picture is drawn again); the stats show `deinterlaced_pct` |
+| `GET /api/video?pause=1` | Play / pause toggle (test: compare a paused picture with `deint=0` and `deint=1`) |
 | `GET /api/video?membench=1` | PSRAM memcpy throughput |
 | `GET /api/video?cpu=<ms>` | CPU load per task and per core over the window (FreeRTOS run time stats, enabled in `sdkconfig.defaults.esp32p4`) |
 
@@ -124,6 +140,7 @@ allocation length is exact, as the JMicron bridge needs).
 | AC-3, downmixed to stereo | | 1.8 ms per 32 ms frame (core 0); was 10.3 ms with liba52's `double` FFT temporaries (software on the single-precision FPU, see [components/liba52/README.md](../components/liba52/README.md)) |
 | MPEG-1 Layer II stereo | | 1.6 ms per 24 ms frame (core 0) |
 | CSS descrambling | | ~3 % of core 0 at 1 MB/s |
+| Repack 720x576, woven / with the blend deinterlace | | 12.6 / 17.8 ms per frame (core 0) |
 
 CPU load per core (V3, `api/video?cpu=10000`, ALPS_FLYING title 1 at 2:45, heavy interlaced, AC-3):
 
@@ -151,5 +168,7 @@ pictures per second on the V3 with the conversion on core 0.
   table holds until the next one), forced-activate buttons, menu languages other than the first / English,
   chapters spanning several PGCs.
 - LPCM, DTS.
-- Deinterlacing (interlaced content is shown woven).
+- Better deinterlacing: the blend softens vertical detail everywhere and leaves a faint ghost on motion. Bob (each
+  field on its own at 50 Hz) would need two PPA scalings per frame and per-field repacking (the packed format has U
+  on even and V on odd lines); motion-adaptive blending would keep static areas sharp for more CPU.
 - The app slot is ~96 % full: the partition table needs bigger app slots before more goes in (needs a cable flash).

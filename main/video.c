@@ -69,6 +69,7 @@ typedef struct {
     uint8_t refs;     /* REF_DEC | REF_DISP */
     uint8_t fields;   /* display duration in fields (2, or 3 with repeat_first_field) */
     bool skipped;     /* B picture not decoded (decoder behind): not shown, the previous one stays longer */
+    bool interlaced;  /* not a progressive frame: its two fields are from different times (deinterlaced) */
     bool tagged;      /* tag_ms is valid: title time of the VOBU the picture starts in */
     uint32_t tag_ms;
     bool has_pts;
@@ -79,7 +80,7 @@ typedef struct {
 
 typedef struct {
     int64_t us_decode, us_demux, us_repack, us_ppa, us_css, us_worker;
-    uint32_t sl_local, sl_remote;
+    uint32_t sl_local, sl_remote, interlaced;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
 } stats_t;
@@ -88,6 +89,7 @@ static struct {
     bool running, stop, fast, nodisp;
     bool no_skip_b;         /* test (api/video?skip=0): never skip B pictures (default: skip when behind) */
     bool no_mt;             /* test (api/video?mt=0): all slices on the decoder's core */
+    bool no_deint;          /* api/video?deint=0: interlaced pictures shown woven (as decoded) */
     bool mt_ok;             /* the slice worker (core 0) exists */
     char path[128];
     uint8_t *chunk_mem;
@@ -457,6 +459,7 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
             }
             const mpeg2_picture_t *p = info->current_picture;
             V.frames[idx].fields = p->nb_fields ? p->nb_fields : 2;
+            V.frames[idx].interlaced = !(p->flags & PIC_FLAG_PROGRESSIVE_FRAME);
             /* Behind schedule: don't decode B pictures (nothing refers to them) until the display has caught up */
             bool skip = (p->flags & PIC_MASK_CODING_TYPE) == PIC_FLAG_CODING_TYPE_B && !V.fast && !V.no_skip_b && V.showing &&
                         (V.lag >= LAG_SKIP || uxQueueMessagesWaiting(V.display_q) < LOW_WATER || V.av_behind);
@@ -712,12 +715,76 @@ static void repack(const frame_t *f, uint8_t *out)
     }
 }
 
+/* Byte-wise averages of 4 pixels in a word: rounded down / up */
+static inline uint32_t avg_dn(uint32_t a, uint32_t b)
+{
+    return (a & b) + (((a ^ b) >> 1) & 0x7F7F7F7F);
+}
+
+static inline uint32_t avg_up(uint32_t a, uint32_t b)
+{
+    return (a | b) - (((a ^ b) >> 1) & 0x7F7F7F7F);
+}
+
+/** Vertical [1 2 1] / 4 (one rounding down, one up: no bias) */
+static inline uint32_t blend(uint32_t above, uint32_t line, uint32_t below)
+{
+    return avg_up(avg_dn(above, below), line);
+}
+
+/*
+ * Repack with a linear blend deinterlace, for interlaced pictures: each line becomes 1/4 the line above + 1/2 itself
+ * + 1/4 the line below, the neighbours being lines of the other field. Combing disappears; vertical detail and fast
+ * motion get a little soft (a ghost of the other field). The chroma rows of interlaced 4:2:0 alternate between the
+ * fields too: blended the same way. The neighbour lines are in cache (each line is read from PSRAM once, as in
+ * repack()): it only adds ALU work on the display core.
+ */
+static void repack_deint(const frame_t *f, uint8_t *out)
+{
+    const unsigned w = V.w, h = V.h, cw = V.chroma_w, ch = V.chroma_h;
+    const uint8_t *Y = f->buf[0], *U = f->buf[1], *Vp = f->buf[2];
+    for (unsigned y = 0; y < h; y += 2) {
+        const uint32_t *ya = (const uint32_t *)(Y + (y ? y - 1 : 0) * w);       /* above y */
+        const uint32_t *y0 = (const uint32_t *)(Y + y * w);
+        const uint32_t *y1 = (const uint32_t *)(Y + (y + 1) * w);
+        const uint32_t *yb = (const uint32_t *)(Y + (y + 2 < h ? y + 2 : y + 1) * w); /* below y + 1 */
+        unsigned c = y / 2, cu = c ? c - 1 : 0, cd = c + 1 < ch ? c + 1 : c;
+        const uint32_t *ua = (const uint32_t *)(U + cu * cw), *u0 = (const uint32_t *)(U + c * cw);
+        const uint32_t *ub = (const uint32_t *)(U + cd * cw);
+        const uint32_t *va = (const uint32_t *)(Vp + cu * cw), *v0 = (const uint32_t *)(Vp + c * cw);
+        const uint32_t *vb = (const uint32_t *)(Vp + cd * cw);
+        uint32_t *o0 = (uint32_t *)(out + (size_t)y * w * 3 / 2), *o1 = (uint32_t *)((uint8_t *)o0 + w * 3 / 2);
+        for (unsigned x = 0; x < w; x += 8) {
+            uint32_t pa0 = *ya++, pa1 = *ya++, p00 = *y0++, p01 = *y0++, p10 = *y1++, p11 = *y1++;
+            uint32_t pb0 = *yb++, pb1 = *yb++;
+            uint32_t a = blend(pa0, p00, p10), b = blend(pa1, p01, p11);
+            uint32_t k = blend(*ua++, *u0++, *ub++);
+            o0[0] = (k & 0xFF) | ((a & 0xFFFF) << 8) | ((k & 0xFF00) << 16);
+            o0[1] = (a >> 16) | (k & 0xFF0000) | (b << 24);
+            o0[2] = ((b >> 8) & 0xFF) | ((k >> 24) << 8) | (b & 0xFFFF0000);
+            o0 += 3;
+            a = blend(p00, p10, pb0);
+            b = blend(p01, p11, pb1);
+            k = blend(*va++, *v0++, *vb++);
+            o1[0] = (k & 0xFF) | ((a & 0xFFFF) << 8) | ((k & 0xFF00) << 16);
+            o1[1] = (a >> 16) | (k & 0xFF0000) | (b << 24);
+            o1[2] = ((b >> 8) & 0xFF) | ((k >> 24) << 8) | (b & 0xFFFF0000);
+            o1 += 3;
+        }
+    }
+}
+
 static void show(const frame_t *f, void *fb)
 {
     const uint8_t *in = f->buf[0];
     if (V.repack_mode) {
         int64_t t0 = esp_timer_get_time();
-        repack(f, V.packed);
+        if (f->interlaced && !V.no_deint) {
+            repack_deint(f, V.packed);
+            V.st.interlaced++;
+        } else {
+            repack(f, V.packed);
+        }
         V.st.us_repack += esp_timer_get_time() - t0;
         in = V.packed;
     }
@@ -1757,7 +1824,7 @@ int video_status_json(char *out, size_t cap)
                     "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
                     "\"I\":%"PRIu32",\"P\":%"PRIu32",\"B\":%"PRIu32",\"window\":{\"s\":%.1f,\"dec_fps\":%.1f,"
                     "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,"
-                    "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"worker_busy\":%.0f,\"slices_on_worker\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
+                    "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"worker_busy\":%.0f,\"slices_on_worker\":%.0f,\"deinterlaced_pct\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
                     V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
@@ -1771,7 +1838,8 @@ int video_status_json(char *out, size_t cap)
                     disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt,
                     (s.us_worker - l.us_worker) * 100.0 / dt,
                     (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) ?
-                    (s.sl_remote - l.sl_remote) * 100.0 / (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) : 0.0, refresh_meas, V.refresh_hz);
+                    (s.sl_remote - l.sl_remote) * 100.0 / (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) : 0.0,
+                    disp ? (s.interlaced - l.interlaced) * 100.0 / disp : 0.0, refresh_meas, V.refresh_hz);
 }
 
 /* Test: libmpeg2's C versions instead of the PIE ones (pie=0/1) */
@@ -2006,6 +2074,15 @@ esp_err_t video_handler(httpd_req_t *req)
             mpeg2_idct_copy = idct_copy_check;
             mpeg2_idct_add = idct_add_check;
         }
+    }
+    char deint[4] = "";
+    if (httpd_query_key_value(q, "deint", deint, sizeof(deint)) == ESP_OK) {
+        V.no_deint = deint[0] == '0'; /* at once */
+        V.ov_gen++;                   /* a paused picture is drawn again */
+    }
+    char pause[4] = "";
+    if (httpd_query_key_value(q, "pause", pause, sizeof(pause)) == ESP_OK) {
+        video_cmd(VCMD_PAUSE, 0, 0); /* toggle */
     }
     char mt[4] = "";
     if (httpd_query_key_value(q, "mt", mt, sizeof(mt)) == ESP_OK) {
