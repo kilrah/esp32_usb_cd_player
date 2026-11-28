@@ -111,6 +111,7 @@ allocation length is exact, as the JMicron bridge needs).
 | `GET /api/video?dump=packed\|fb` | After a stop: the last picture (PPA input) or the frame buffer |
 | `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600) |
 | `GET /api/video?membench=1` | PSRAM memcpy throughput |
+| `GET /api/video?cpu=<ms>` | CPU load per task and per core over the window (FreeRTOS run time stats, enabled in `sdkconfig.defaults.esp32p4`) |
 
 ## Measurements
 
@@ -118,9 +119,13 @@ allocation length is exact, as the JMicron bridge needs).
 |---|---|---|
 | Heavy interlaced clip, decoder alone (C -> PIE + IRAM) | 18.1 -> 28.9 fps | ~37 ms/frame incl. conversion |
 | PPA, 720x576 YUV420 -> 990x576 RGB565 | 22.5 ms | 11.5 ms |
-| AC-3 stereo, 320 kbit/s | | 10.3 ms per 32 ms frame (core 0) |
+| AC-3, downmixed to stereo | | 1.8 ms per 32 ms frame (core 0); was 10.3 ms with liba52's `double` FFT temporaries (software on the single-precision FPU, see [components/liba52/README.md](../components/liba52/README.md)) |
 | MPEG-1 Layer II stereo | | 1.6 ms per 24 ms frame (core 0) |
 | CSS descrambling | | ~3 % of core 0 at 1 MB/s |
+
+CPU load per core on heavy content (V3, `api/video?cpu=5000`, AC-3 title): core 1: decoder 79 %, LVGL 3 %, idle 17 %;
+core 0: display (repack + PPA) 32 %, audio 6.5 %, reader 2.3 %, idle 58 %. The decoder (core 1) is the bottleneck;
+core 0 has room for part of it (slice-parallel decoding, not done).
 
 The PSRAM bandwidth is the shared limit (panel scan-out ~61 MB/s at 50 Hz, PPA, decoder, conversion). Easy content
 plays without skipping; heavy content (fast motion, high bitrate) runs the decoder at ~97 % and skips ~0.5 B

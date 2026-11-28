@@ -1844,6 +1844,61 @@ static esp_err_t dump(httpd_req_t *req, const char *what)
     return httpd_resp_send_chunk(req, NULL, 0);
 }
 
+/** CPU load per task and per core over @p ms (FreeRTOS run time stats): JSON */
+static esp_err_t cpu_report(httpd_req_t *req, int ms)
+{
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    UBaseType_t cap = uxTaskGetNumberOfTasks() + 8;
+    TaskStatus_t *a = calloc(cap, sizeof(TaskStatus_t)), *b = calloc(cap, sizeof(TaskStatus_t));
+    char *out = malloc(3072);
+    if (!a || !b || !out) {
+        free(a);
+        free(b);
+        free(out);
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+    }
+    configRUN_TIME_COUNTER_TYPE ta, tb;
+    UBaseType_t na = uxTaskGetSystemState(a, cap, &ta);
+    vTaskDelay(pdMS_TO_TICKS(ms));
+    UBaseType_t nb = uxTaskGetSystemState(b, cap, &tb);
+    double total = (double)(tb - ta); /* per core: the run time clock is wall time */
+    double busy[3] = {0};             /* core 0, core 1, unpinned */
+    int n = snprintf(out, 3072, "{\"ms\":%d,\"tasks\":[", ms);
+    bool first = true;
+    for (UBaseType_t i = 0; i < nb; i++) {
+        configRUN_TIME_COUNTER_TYPE prev = 0;
+        for (UBaseType_t k = 0; k < na; k++) {
+            if (a[k].xHandle == b[i].xHandle) {
+                prev = a[k].ulRunTimeCounter;
+                break;
+            }
+        }
+        double pct = total > 0 ? (b[i].ulRunTimeCounter - prev) * 100.0 / total : 0;
+        BaseType_t core = xTaskGetCoreID(b[i].xHandle);
+        bool idle = strncmp(b[i].pcTaskName, "IDLE", 4) == 0;
+        if (!idle) {
+            busy[core == 0 ? 0 : core == 1 ? 1 : 2] += pct;
+        }
+        if (pct >= 0.1 && n < 3000) {
+            n += snprintf(out + n, 3072 - n, "%s{\"name\":\"%s\",\"core\":%d,\"prio\":%u,\"pct\":%.1f}",
+                          first ? "" : ",", b[i].pcTaskName, core == tskNO_AFFINITY ? -1 : (int)core,
+                          (unsigned)b[i].uxCurrentPriority, pct);
+            first = false;
+        }
+    }
+    snprintf(out + n, 3072 - n, "],\"core0_pinned\":%.1f,\"core1_pinned\":%.1f,\"unpinned\":%.1f}\n", busy[0],
+             busy[1], busy[2]);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_sendstr(req, out);
+    free(a);
+    free(b);
+    free(out);
+    return err;
+#else
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS is off");
+#endif
+}
+
 esp_err_t video_handler(httpd_req_t *req)
 {
     char q[200] = "", path[128] = "", fast[4] = "0", stop[4] = "0", nodisp[4] = "0", skip[4] = "1", mb[4] = "0";
@@ -1906,6 +1961,11 @@ esp_err_t video_handler(httpd_req_t *req)
             mpeg2_idct_copy = idct_copy_check;
             mpeg2_idct_add = idct_add_check;
         }
+    }
+    char cpu[8] = "";
+    if (httpd_query_key_value(q, "cpu", cpu, sizeof(cpu)) == ESP_OK) {
+        int ms = atoi(cpu);
+        return cpu_report(req, ms < 100 ? 100 : ms > 10000 ? 10000 : ms);
     }
     char what[8] = "";
     if (httpd_query_key_value(q, "dump", what, sizeof(what)) == ESP_OK) {

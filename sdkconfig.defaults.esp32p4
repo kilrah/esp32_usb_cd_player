@@ -34,3 +34,6 @@ CONFIG_LCD_DSI_ISR_CACHE_SAFE=y
 # 53 -> 78 MB/s and decoding 32 -> 39 fps; 512 KB added nothing
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Per-task run time (api/video?cpu=<ms>: CPU load per task and core during video playback)
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y

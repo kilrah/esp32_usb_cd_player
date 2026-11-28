@@ -4,7 +4,9 @@ idf_component_register(SRCS "liba52/bitstream.c" "liba52/imdct.c" "liba52/bit_al
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "." "liba52")
 # Runs from flash: audio needs a few % of a core, and internal RAM is needed elsewhere (decoder stack, DMA)
-target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -Wno-unused-but-set-variable -Wno-implicit-fallthrough
+# -fsingle-precision-constant: the P4's FPU is single precision only, and constants like LEVEL_3DB (0.7071...,
+# unsuffixed) made the per-coefficient dither and coupling products double-precision software calls
+target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -fsingle-precision-constant -Wno-unused-but-set-variable -Wno-implicit-fallthrough
                        -Wno-sign-compare -Wno-unused-variable -Wno-maybe-uninitialized -Wno-old-style-declaration
                        -Wno-unused-function
                        # 2002 idioms: ifft_pass() gets "roots16 - 4" but only reads weight[n..] (in bounds); the tables
