@@ -35,6 +35,9 @@ static int mpeg2_accels = 0;
 
 #define BUFFER_SIZE (1194 * 1024)
 
+void (* mpeg2_slice_dispatch) (mpeg2_decoder_t * decoder, int code, const uint8_t * buffer, int len) = NULL;
+void (* mpeg2_slices_sync) (void) = NULL;
+
 const mpeg2_info_t * mpeg2_info (mpeg2dec_t * mpeg2dec)
 {
     return &(mpeg2dec->info);
@@ -185,8 +188,13 @@ mpeg2_state_t mpeg2_parse (mpeg2dec_t * mpeg2dec)
 	    }
 	    mpeg2dec->bytes_since_tag += copied;
 
-	    mpeg2_slice (&(mpeg2dec->decoder), mpeg2dec->code,
-			 mpeg2dec->chunk_start);
+	    if (mpeg2_slice_dispatch)	/* ESP32-P4: may be decoded on the other core */
+		mpeg2_slice_dispatch (&(mpeg2dec->decoder), mpeg2dec->code,
+				      mpeg2dec->chunk_start,
+				      mpeg2dec->chunk_ptr - mpeg2dec->chunk_start);
+	    else
+		mpeg2_slice (&(mpeg2dec->decoder), mpeg2dec->code,
+			     mpeg2dec->chunk_start);
 	    mpeg2dec->code = mpeg2dec->buf_start[-1];
 	    mpeg2dec->chunk_ptr = mpeg2dec->chunk_start;
 	}
@@ -196,6 +204,9 @@ mpeg2_state_t mpeg2_parse (mpeg2dec_t * mpeg2dec)
 	    return STATE_BUFFER;
     }
 
+    /* not a slice: the picture's slices are all dispatched, wait for them */
+    if (mpeg2_slices_sync)
+	mpeg2_slices_sync ();
     mpeg2dec->action = mpeg2_seek_header;
     switch (mpeg2dec->code) {
     case 0x00:

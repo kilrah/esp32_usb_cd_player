@@ -17,6 +17,7 @@ with heavy content.
 |---|---|
 | reader `vread` (0, 7) | Reads the title's cells (sector ranges from the IFO) with `atapi_host_read_data`, 64 KB chunks, 24 chunks (1.5 MB) ahead. Takes the selected audio stream out of the packs right away (so the sound always has ~1.5 s buffered) |
 | decoder `vdec` (1, **1**) | Demux (video PES, navigation packs: title time; PTS), libmpeg2 with the PIE motion compensation and IDCT. Priority below LVGL (2): the UI stays responsive. Stack in DMA-capable internal RAM (PIE can't store to LP SRAM) |
+| slice worker `vdec2` (0, 2) | Part of each picture's slices ([components/libmpeg2/libmpeg2/slice_mt.c](../components/libmpeg2/libmpeg2/slice_mt.c)): MPEG-2 slices are independent within a picture. The decoder gives the worker a slice while it has fewer than 2 waiting and decodes the others itself (the split follows the load; ~40 % on the worker on heavy content), the worker decodes with its own copy of the decoder state (taken at its first slice of each picture), and the decoder waits for it when the picture's slices are over (a hook in `mpeg2_parse()`), before the picture is reported. Repack mode only (the convert hook needs the rows in order). 4 KB stack in DMA-capable internal RAM, 3 x 64 KB slice slots in PSRAM |
 | display `vdisp` (0, 6) | Repacks the planar picture to the PPA's packed YUV420, PPA scale + RGB565 into a hidden panel frame buffer (triple buffering), blends the transport bar, flips on the panel refresh (50 Hz for PAL, 59.94 for NTSC, via `board_lcd_set_refresh()`), pictures held for 2 (or 3: pulldown) refreshes |
 | audio `dvd_audio` (0, 7) | AC-3 frames (liba52, stereo downmix, player volume, no DRC) or MPEG audio frames (minimp3, CC0: [components/minimp3](../components/minimp3/README.md); Layer I/II/III, mono doubled) to I2S at the stream's rate (48 kHz); the playback clock. AC-3 is a sub-stream of private stream 1 (0x80-0x87), MPEG audio a PES stream of its own (0xC0-0xC7) |
 | `vcmd` (0, 4) | UI commands (play, seek, chapter, stop, menu keys and buttons) and the end-of-stream events, in order: runs the VM; start/stop paths share one lock (web API and UI) |
@@ -109,7 +110,8 @@ allocation length is exact, as the JMicron bridge needs).
 | `GET /api/video?pie=0\|1\|m\|i\|v` | C or PIE (all / MC only / IDCT only); `v` checks every IDCT against the C one and logs mismatches |
 | `GET /api/video?probe=1` | PIE instruction probes and the IDCT unit test on the chip (console) |
 | `GET /api/video?dump=packed\|fb` | After a stop: the last picture (PPA input) or the frame buffer |
-| `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600) |
+| `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600). Copied first: streaming the buffer itself took ~1 s while the display redrew it, so captures were stacks of bands from successive pictures (not a decoding fault) |
+| `GET /api/video?mt=0\|1` | Slices on one core / both cores (default), from the next start; the stats show `worker_busy` and `slices_on_worker` |
 | `GET /api/video?membench=1` | PSRAM memcpy throughput |
 | `GET /api/video?cpu=<ms>` | CPU load per task and per core over the window (FreeRTOS run time stats, enabled in `sdkconfig.defaults.esp32p4`) |
 
@@ -123,9 +125,18 @@ allocation length is exact, as the JMicron bridge needs).
 | MPEG-1 Layer II stereo | | 1.6 ms per 24 ms frame (core 0) |
 | CSS descrambling | | ~3 % of core 0 at 1 MB/s |
 
-CPU load per core on heavy content (V3, `api/video?cpu=5000`, AC-3 title): core 1: decoder 79 %, LVGL 3 %, idle 17 %;
-core 0: display (repack + PPA) 32 %, audio 6.5 %, reader 2.3 %, idle 58 %. The decoder (core 1) is the bottleneck;
-core 0 has room for part of it (slice-parallel decoding, not done).
+CPU load per core (V3, `api/video?cpu=10000`, ALPS_FLYING title 1 at 2:45, heavy interlaced, AC-3):
+
+| | one core | slices on both cores |
+|---|---|---|
+| Decoding without B skipping (`skip=0`) | 23.1 fps (falls behind, A/V -0.4 s) | 25.0 fps (real time) |
+| B pictures skipped (default), 10 s | 21 | 0 |
+| Core 1: decoder / idle | 94 % / 2 % | 77 % / 19 % |
+| Core 0: slice worker / idle | - / 60 % | 46 % (39 % of the slices) / 12 % |
+| Decode only (`nodisp=1`, start of the VOB) | 45.5 fps | 53.4 fps |
+
+The worker takes up to half of the slices, but decoding only gets ~17 % faster: both cores read reference pictures and
+write frames through the same PSRAM and L2 cache.
 
 The PSRAM bandwidth is the shared limit (panel scan-out ~61 MB/s at 50 Hz, PPA, decoder, conversion). Easy content
 plays without skipping; heavy content (fast motion, high bitrate) runs the decoder at ~97 % and skips ~0.5 B

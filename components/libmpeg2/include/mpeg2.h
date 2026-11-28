@@ -184,6 +184,16 @@ void mpeg2_tag_picture (mpeg2dec_t * mpeg2dec, uint32_t tag, uint32_t tag2);
 void mpeg2_init_fbuf (mpeg2_decoder_t * decoder, uint8_t * current_fbuf[3],
 		      uint8_t * forward_fbuf[3], uint8_t * backward_fbuf[3]);
 void mpeg2_slice (mpeg2_decoder_t * decoder, int code, const uint8_t * buffer);
+
+/* ESP32-P4 (dvd branch): part of each picture's slices decoded by a worker on the other core (slice_mt.c).
+ * mpeg2_slice_dispatch replaces the direct mpeg2_slice() call when set; mpeg2_slices_sync runs when a picture's
+ * slices are over (before libmpeg2 reports anything about the picture). */
+extern void (* mpeg2_slice_dispatch) (mpeg2_decoder_t * decoder, int code, const uint8_t * buffer, int len);
+extern void (* mpeg2_slices_sync) (void);
+int mpeg2_mt_init (int core, int priority);	/* the worker task (once) */
+void mpeg2_mt_enable (int on);			/* install / remove the hooks */
+void mpeg2_mt_sync (void);			/* wait for the slices given to the worker */
+void mpeg2_mt_stats (uint32_t * local, uint32_t * remote, uint64_t * us_worker);
 int mpeg2_guess_aspect (const mpeg2_sequence_t * sequence,
 			unsigned int * pixel_width,
 			unsigned int * pixel_height);

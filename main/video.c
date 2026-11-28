@@ -78,7 +78,8 @@ typedef struct {
 #define REF_DISP 2
 
 typedef struct {
-    int64_t us_decode, us_demux, us_repack, us_ppa, us_css;
+    int64_t us_decode, us_demux, us_repack, us_ppa, us_css, us_worker;
+    uint32_t sl_local, sl_remote;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
 } stats_t;
@@ -86,6 +87,8 @@ typedef struct {
 static struct {
     bool running, stop, fast, nodisp;
     bool no_skip_b;         /* test (api/video?skip=0): never skip B pictures (default: skip when behind) */
+    bool no_mt;             /* test (api/video?mt=0): all slices on the decoder's core */
+    bool mt_ok;             /* the slice worker (core 0) exists */
     char path[128];
     uint8_t *chunk_mem;
     QueueHandle_t free_chunks, full_chunks, display_q;
@@ -494,6 +497,7 @@ static bool run_parser(mpeg2dec_t *d, const mpeg2_info_t *info)
 static void decoder_task(void *arg)
 {
     mpeg2dec_t *d = mpeg2_init();
+    mpeg2_mt_enable(V.mt_ok && !V.no_mt && V.repack_mode); /* slices on both cores (not with the convert hook) */
     s_defer_disp = s_defer_disc = -1;
     const mpeg2_info_t *info = mpeg2_info(d);
     bool ok = d != NULL;
@@ -568,6 +572,7 @@ static void decoder_task(void *arg)
         xQueueSend(V.free_chunks, &c, portMAX_DELAY);
         ok = ok && !V.stop;
     }
+    mpeg2_mt_enable(0); /* waits for the worker: no frame is written after this */
     int end = -1;
     V.dec_done = true;
     xQueueSend(V.display_q, &end, portMAX_DELAY);
@@ -1172,6 +1177,11 @@ static esp_err_t init_once(void)
     const ppa_client_config_t blend = {.oper_type = PPA_OPERATION_BLEND};
     ESP_RETURN_ON_ERROR(ppa_register_client(&blend, &V.ppa_blend), TAG, "PPA blend");
     V.done = xSemaphoreCreateCounting(3, 0);
+    /* slice worker on core 0, below the display, audio and reader tasks */
+    V.mt_ok = mpeg2_mt_init(0, 2) == 0;
+    if (!V.mt_ok) {
+        ESP_LOGW(TAG, "No slice worker: decoding on one core");
+    }
     return ESP_OK;
 }
 
@@ -1700,6 +1710,9 @@ void video_stop(void)
 int video_status_json(char *out, size_t cap)
 {
     int64_t now = esp_timer_get_time();
+    uint64_t us_worker;
+    mpeg2_mt_stats(&V.st.sl_local, &V.st.sl_remote, &us_worker);
+    V.st.us_worker = us_worker;
     stats_t s = V.st, l = V.last;
     int64_t dt = now - V.t_last;
     if (dt <= 0) {
@@ -1723,7 +1736,7 @@ int video_status_json(char *out, size_t cap)
                     "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
                     "\"I\":%"PRIu32",\"P\":%"PRIu32",\"B\":%"PRIu32",\"window\":{\"s\":%.1f,\"dec_fps\":%.1f,"
                     "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,"
-                    "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
+                    "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"worker_busy\":%.0f,\"slices_on_worker\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
                     V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
@@ -1734,7 +1747,10 @@ int video_status_json(char *out, size_t cap)
                     dec * 1e6 / dt, disp * 1e6 / dt, (s.us_decode - l.us_decode) * 100.0 / dt,
                     (s.us_demux - l.us_demux) * 100.0 / dt,
                     disp ? (s.us_repack - l.us_repack) / 1000.0 / disp : 0.0,
-                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt, refresh_meas, V.refresh_hz);
+                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt,
+                    (s.us_worker - l.us_worker) * 100.0 / dt,
+                    (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) ?
+                    (s.sl_remote - l.sl_remote) * 100.0 / (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) : 0.0, refresh_meas, V.refresh_hz);
 }
 
 /* Test: libmpeg2's C versions instead of the PIE ones (pie=0/1) */
@@ -1820,10 +1836,19 @@ static esp_err_t dump(httpd_req_t *req, const char *what)
     const uint8_t *p = NULL;
     size_t n = 0;
     const frame_t *f = &V.frames[V.dbg_frame];
+    uint8_t *snap = NULL;
     if (!strcmp(what, "screen") && D.fbs[0]) {
-        /* the frame buffer on screen (while playing too) */
-        p = D.fbs[D.shown], n = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
-        esp_cache_msync((void *)p, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+        /* the frame buffer on screen (while playing too). Copied first: sending takes ~1 s, and while playing the
+         * buffer is drawn again 2 flips later (the capture was a stack of bands from successive pictures) */
+        n = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2;
+        snap = heap_caps_malloc(n, MALLOC_CAP_SPIRAM);
+        if (!snap) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no memory");
+        }
+        const uint8_t *fb = D.fbs[D.shown];
+        esp_cache_msync((void *)fb, n, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+        memcpy(snap, fb, n);
+        p = snap;
     } else if (V.running || !V.w) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "stop first");
     } else if (!strcmp(what, "packed")) {
@@ -1835,13 +1860,12 @@ static esp_err_t dump(httpd_req_t *req, const char *what)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "dump=packed|fb|screen");
     }
     httpd_resp_set_type(req, "application/octet-stream");
-    for (size_t o = 0; o < n; o += 16384) {
-        esp_err_t err = httpd_resp_send_chunk(req, (const char *)p + o, MIN(16384, n - o));
-        if (err != ESP_OK) {
-            return err;
-        }
+    esp_err_t err = ESP_OK;
+    for (size_t o = 0; o < n && err == ESP_OK; o += 16384) {
+        err = httpd_resp_send_chunk(req, (const char *)p + o, MIN(16384, n - o));
     }
-    return httpd_resp_send_chunk(req, NULL, 0);
+    heap_caps_free(snap);
+    return err == ESP_OK ? httpd_resp_send_chunk(req, NULL, 0) : err;
 }
 
 /** CPU load per task and per core over @p ms (FreeRTOS run time stats): JSON */
@@ -1961,6 +1985,10 @@ esp_err_t video_handler(httpd_req_t *req)
             mpeg2_idct_copy = idct_copy_check;
             mpeg2_idct_add = idct_add_check;
         }
+    }
+    char mt[4] = "";
+    if (httpd_query_key_value(q, "mt", mt, sizeof(mt)) == ESP_OK) {
+        V.no_mt = mt[0] == '0'; /* from the next start */
     }
     char cpu[8] = "";
     if (httpd_query_key_value(q, "cpu", cpu, sizeof(cpu)) == ESP_OK) {

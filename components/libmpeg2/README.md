@@ -16,6 +16,10 @@ Changes for the ESP32-P4:
 - `idct.c`, `motion_comp.c`: select the PIE versions on the P4; C references exported for tests.
 - `header.c`: clears the ids of the 3 frame buffer slots (custom frame buffers reported garbage ids before).
 - `linker.lf`: decoder code and tables in internal RAM (+5 %).
+- `slice_mt.c` (new), `decode.c`, `mpeg2.h`: slices on both cores. `mpeg2_parse()` calls `mpeg2_slice_dispatch`
+  instead of `mpeg2_slice()` when it is set, and `mpeg2_slices_sync` when a picture's slices are over; the worker
+  task decodes the slices it is given with its own copy of the decoder state. On heavy content: 23 -> 25 fps
+  (real time) on a rev 3.2 P4, ~40 % of the slices on the worker (see `docs/DVD.md`).
 
 Heavy interlaced DVD content (7.6 Mbit/s, fast motion): 18 fps in plain C, 29 fps with the PIE and internal RAM on
 a rev 1.x P4 at 360 MHz (decoder alone).
