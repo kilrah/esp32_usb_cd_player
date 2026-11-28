@@ -60,9 +60,10 @@ static struct {
     a52_state_t *a52;
     uint8_t frame[MAX_FRAME];
     int16_t out[FRAME_SAMPLES * 2];
-    uint32_t frames, resyncs;
+    uint32_t frames, resyncs, dropped, early, first_pts;
     uint64_t us_decode, us_write;
     uint32_t starved;   /* writes that returned at once: the DMA queue had run dry (underrun) */
+    volatile int64_t progress_us; /* when the audio task last consumed data */
 } A;
 
 static inline uint32_t avail(void)
@@ -82,11 +83,14 @@ void dvd_audio_feed(const uint8_t *data, size_t len, bool has_pts, uint32_t pts)
     if (!A.active || !len) {
         return;
     }
-    for (int i = 0; RING_SIZE - avail() < len; i++) {
-        if (i > 100 || !A.active) {
+    /* Full: wait for the sound to drain (a still picture with music: the sound paces the reader). At 100 Hz a
+     * pdMS_TO_TICKS(5) delay is 0 ticks, which only yields: wait whole ticks, up to a second of time */
+    for (int64_t t0 = esp_timer_get_time(); RING_SIZE - avail() < len;) {
+        if (esp_timer_get_time() - t0 > 1000000 || !A.active) {
+            A.dropped += len;
             return; /* not draining (paused for long, or stopped): drop */
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        vTaskDelay(1);
     }
     if (has_pts) {
         if (A.mw - A.mr >= N_MARKS) {
@@ -244,6 +248,7 @@ static void audio_task(void *arg)
         uint32_t start = A.rd;
         ring_copy(A.frame, start, len);
         A.rd += len;
+        A.progress_us = esp_timer_get_time();
 
         if (rate != A.rate) {
             audio_out_set_rate(rate);
@@ -266,7 +271,11 @@ static void audio_task(void *arg)
         A.last_ticks = ticks;
 
         if (!A.started) {
+            if (!A.early) {
+                A.first_pts = pts;
+            }
             if ((int32_t)(pts + ticks - A.go_pts) <= 0) {
+                A.early++;
                 continue; /* before the first picture */
             }
             if ((int32_t)(pts - A.go_pts) > 90 * 20) {
@@ -315,7 +324,7 @@ esp_err_t dvd_audio_start(uint8_t substream, dvd_audio_codec_t codec)
     A.mw = A.mr = 0;
     A.go = A.started = A.paused = false;
     A.clock_valid = false;
-    A.frames = A.resyncs = A.starved = 0;
+    A.frames = A.resyncs = A.starved = A.dropped = A.early = 0;
     A.us_decode = A.us_write = 0;
     A.last_pts = 0;
     A.last_ticks = 0;
@@ -352,7 +361,9 @@ void dvd_audio_stop(bool keep_rate)
     }
     A.clock_valid = false;
     A.sub = 0;
-    ESP_LOGI(TAG, "Stopped: %"PRIu32" frames, %"PRIu32" resync bytes", A.frames, A.resyncs);
+    ESP_LOGI(TAG, "Stopped: %"PRIu32" frames, %"PRIu32" resync bytes, %"PRIu32" bytes dropped, %"PRIu32
+             " frames before the picture (go %"PRIu32", first %"PRIu32")", A.frames, A.resyncs, A.dropped, A.early,
+             A.go_pts, A.first_pts);
     if (!keep_rate) {
         audio_out_set_rate(AUDIO_SAMPLE_RATE); /* back to CD audio */
     }
@@ -360,6 +371,7 @@ void dvd_audio_stop(bool keep_rate)
 
 void dvd_audio_go(uint32_t pts)
 {
+    A.progress_us = esp_timer_get_time();
     A.go_pts = pts;
     A.go = true;
     if (A.task) {
@@ -391,6 +403,20 @@ void dvd_audio_stats(uint32_t *frames, uint32_t *starved, uint32_t *us_decode_av
     *starved = A.starved;
     *us_decode_avg = A.frames ? (uint32_t)(A.us_decode / A.frames) : 0;
     *buffered = avail();
+}
+
+bool dvd_audio_nearly_full(void)
+{
+    return A.active && avail() > RING_SIZE * 3 / 4;
+}
+
+bool dvd_audio_playing_out(void)
+{
+    if (!A.active || !A.go || avail() < HDR_BYTES) {
+        return false;
+    }
+    /* paused: still to play; otherwise as long as it makes progress (a broken tail never ends) */
+    return A.paused || esp_timer_get_time() - A.progress_us < 300000;
 }
 
 uint8_t dvd_audio_substream(void)

@@ -38,5 +38,11 @@ bool dvd_audio_clock(uint32_t *pts);
 /** Frames decoded, writes that found the DMA queue empty, average decode time (us), bytes buffered */
 void dvd_audio_stats(uint32_t *frames, uint32_t *starved, uint32_t *us_decode_avg, uint32_t *buffered);
 
+/** The buffer is nearly full: the stream carries more sound than pictures (a still with music) */
+bool dvd_audio_nearly_full(void);
+
+/** Started and still has buffered sound to play (the end of a stream waits for it) */
+bool dvd_audio_playing_out(void);
+
 /** Selected stream (as given to dvd_audio_start), 0 if none */
 uint8_t dvd_audio_substream(void);

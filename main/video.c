@@ -902,9 +902,11 @@ static void display_task(void *arg)
      * until the next one replaces it: when paused, or when the overlay changes between pictures, it is drawn again
      * with the new overlay.
      */
-    /* pre-roll: let the decoder fill the queue first (or until the end of a short stream) */
+    /* pre-roll: let the decoder fill the queue first (or until the end of a short stream, or a still picture with
+     * sound: the audio buffer fills up first, then holds the reader back until the sound plays) */
     int64_t t_pre = esp_timer_get_time();
-    while (!V.stop && !V.fast && !V.dec_done && uxQueueMessagesWaiting(V.display_q) < (UBaseType_t)V.preroll &&
+    while (!V.stop && !V.fast && !V.dec_done && !dvd_audio_nearly_full() &&
+           uxQueueMessagesWaiting(V.display_q) < (UBaseType_t)V.preroll &&
            esp_timer_get_time() - t_pre < PREROLL_MAX_MS * 1000LL) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
@@ -936,7 +938,14 @@ static void display_task(void *arg)
         if (idx < 0) {
             if (V.title_mode && !V.stop) {
                 /* End of the stream: the last picture stays up (a still, a menu) with the overlays following, until
-                 * the VM decides what comes next */
+                 * the VM decides what comes next. The sound plays out first (a still picture with music: the whole
+                 * cell's sound comes after its only picture) */
+                while (!V.stop && dvd_audio_playing_out()) {
+                    if (held >= 0 && V.ov_gen != D.ov_seen && !V.nodisp) {
+                        flip(compose(&V.frames[held]));
+                    }
+                    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+                }
                 V.eos = true;
                 video_cmd(VCMD_EOS, (int)V.play_gen, 0);
                 while (!V.stop) {
@@ -1895,7 +1904,7 @@ esp_err_t video_handler(httpd_req_t *req)
         return dump(req, what);
     }
     if (stop[0] == '1') {
-        video_stop();
+        video_stop_wait(); /* under the control lock: a pending end-of-stream event can't restart it */
     } else if (httpd_query_key_value(q, "title", tnum, sizeof(tnum)) == ESP_OK) {
         V.nodisp = false;
         V.skip_b = skip[0] != '0';

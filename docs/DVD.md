@@ -53,6 +53,10 @@ with heavy content.
   end of the PGC. At the end of the stream the display keeps the last picture (the overlays still follow) and the
   VM decides: still (255 = until a button), cell command, next cell, PGC still, post commands. A new PGC continues
   seamlessly on the last picture. Short streams (a menu's few pictures) end the pre-roll when the decoder is done.
+- **Still picture with sound** (a menu with music: one I-frame, then a cell of audio): the pre-roll also ends when the
+  audio buffer is 3/4 full; the full buffer then paces the reader (the feed waits up to 1 s, then drops), and the end
+  of a stream waits until the sound has played out before the VM continues (also no more cut-off title endings).
+  The audio stop log counts dropped bytes and frames discarded before the first picture.
 - **Subpictures and buttons** ([main/dvd_menu.c](../main/dvd_menu.c)): in menu domains, the PGC's subpicture
   stream (wide number for 16:9, else 4:3) is assembled from the demux and RLE-decoded; the navigation packs' PCI
   gives the buttons (the button group for the display type), their highlight colors and commands. The subpicture
