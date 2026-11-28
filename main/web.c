@@ -224,10 +224,24 @@ static esp_err_t send_status(httpd_req_t *req)
 #endif
 
     jw_printf(w, "},\"sys\":{\"heap_internal\":%u,\"heap_internal_min\":%u,\"heap_psram\":%u,"
-              "\"fs_used\":%u,\"fs_total\":%u}}",
+              "\"fs_used\":%u,\"fs_total\":%u}",
               (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
               (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
               (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)fs_used, (unsigned)fs_total);
+#if HAVE_DVD_VIDEO /* builds without DVD video leave "dvd" out (the page hides its parts) */
+    const dvd_disc_t *dvd = video_dvd();
+    video_state_t vs;
+    video_get_state(&vs);
+    jw_printf(w, ",\"dvd\":{\"disc\":%s,\"titles\":%d,\"active\":%s,\"menu\":%s,\"paused\":%s,\"title\":%d,"
+              "\"chapter\":%d,\"chapters\":%d,\"pos\":%"PRIu32",\"len\":%"PRIu32",\"buttons\":%d,\"resume\":%s,"
+              "\"deint\":%s", dvd ? "true" : "false", dvd ? dvd->n_titles : 0, vs.active ? "true" : "false",
+              vs.menu ? "true" : "false", vs.paused ? "true" : "false", vs.title, vs.chapter, vs.chapters,
+              vs.pos_ms / 1000, vs.duration_ms / 1000, vs.buttons, vs.can_resume ? "true" : "false",
+              video_get_deint() ? "true" : "false");
+    jw_kv_str(w, "label", dvd ? dvd->label : "");
+    jw_raw(w, "}", 1);
+#endif
+    jw_raw(w, "}", 1);
     esp_err_t err = jw_end(w);
     free(w);
     return err;
@@ -314,6 +328,16 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         player_set_read_speed(MIN(MAX(arg, 0), 0xFFFF), atoi(m));
     } else if (!strcmp(c, "autoplay")) {
         player_set_autoplay(arg != 0);
+#if HAVE_DVD_VIDEO
+    } else if (!strncmp(c, "dvd_", 4) || !strcmp(c, "deint")) {
+        esp_err_t e = video_web_cmd(c, arg);
+        if (e == ESP_ERR_NOT_SUPPORTED) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown command");
+        }
+        if (e == ESP_ERR_INVALID_STATE) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Not while in a menu / stopped");
+        }
+#endif
     } else {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown command");
     }

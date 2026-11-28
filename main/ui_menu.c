@@ -38,6 +38,9 @@
 #include "storage.h"
 #include "auth.h"
 #include "ui.h"
+#if HAVE_DVD_VIDEO
+#include "video.h"
+#endif
 #include "ui_priv.h"
 
 static const char *TAG = "ui_menu";
@@ -130,8 +133,16 @@ static void reboot_now(void);
 static int get_autoplay(void) { return player_get_autoplay(); }
 static void set_autoplay(int v) { player_set_autoplay(v != 0); }
 
+#if HAVE_DVD_VIDEO
+static int get_deint(void) { return video_get_deint(); }
+static void set_deint(int v) { video_set_deint(v != 0); }
+#endif
+
 static const mi_t s_player_items[] = {
     {.type = MI_TOGGLE, .label = "Autoplay", .get = get_autoplay, .set = set_autoplay},
+#if HAVE_DVD_VIDEO
+    {.type = MI_TOGGLE, .label = "Deinterlace video", .get = get_deint, .set = set_deint},
+#endif
 };
 
 /* ---- Display (backlight) ---- */

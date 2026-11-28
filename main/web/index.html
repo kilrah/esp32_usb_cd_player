@@ -100,6 +100,11 @@ progress { width: 100%; accent-color: var(--accent); }
 ul.nets { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 240px; overflow-y: auto; }
 ul.nets button { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 8px; }
 ul.nets .sub { color: var(--dim); font-size: 13px; }
+.remote { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; max-width: 240px; margin: 16px auto 0; }
+.remote button { padding: 10px 0; }
+.remote .ok { font-weight: 600; }
+.remote-side { display: flex; gap: 8px; justify-content: center; margin-top: 10px; flex-wrap: wrap; }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
@@ -110,7 +115,7 @@ ul.nets .sub { color: var(--dim); font-size: 13px; }
   </header>
   <div class="setup" id="setup" hidden></div>
 
-  <div class="card">
+  <div class="card" id="cd-card">
     <div class="head">
       <div class="head-text">
         <div class="album" id="album">&nbsp;</div>
@@ -136,6 +141,42 @@ ul.nets .sub { color: var(--dim); font-size: 13px; }
     </div>
   </div>
 
+  <div class="card" id="dvd-card" hidden>
+    <div class="album" id="dvd-label">DVD</div>
+    <div class="title" id="dvd-title">Stopped</div>
+    <div class="meta"><span id="dvd-chap"></span><span id="dvd-state"></span></div>
+    <div class="bar disabled" id="dvd-bar" title="Click to seek"><div id="dvd-fill"></div></div>
+    <div class="time"><span id="dvd-pos">--:--</span><span id="dvd-len">--:--</span></div>
+    <div class="transport" id="dvd-transport">
+      <button data-dvd="dvd_prev" data-title title="Previous chapter"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
+      <button data-dvd="dvd_skip" data-v="-30" data-title title="Back 30 s"><svg viewBox="0 0 24 24"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6 8.5 6V6l-8.5 6z"/></svg></button>
+      <button data-dvd="dvd_play" class="play primary" title="Play (the disc's menu) / pause"><svg viewBox="0 0 24 24"><path id="dvd-playicon" d="M8 5v14l11-7z"/></svg></button>
+      <button data-dvd="dvd_stop" title="Stop"><svg viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></svg></button>
+      <button data-dvd="dvd_skip" data-v="30" data-title title="Forward 30 s"><svg viewBox="0 0 24 24"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg></button>
+      <button data-dvd="dvd_next" data-title title="Next chapter"><svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
+      <button data-cmd="eject" title="Eject / load"><svg viewBox="0 0 24 24"><path d="M5 17h14v2H5zm7-12L5.33 15h13.34z"/></svg></button>
+    </div>
+    <div id="dvd-remote" hidden>
+      <div class="remote">
+        <span></span><button data-dvd="dvd_key" data-v="0" title="Up">&#9650;</button><span></span>
+        <button data-dvd="dvd_key" data-v="2" title="Left">&#9664;</button>
+        <button data-dvd="dvd_key" data-v="4" class="ok primary" title="Select">OK</button>
+        <button data-dvd="dvd_key" data-v="3" title="Right">&#9654;</button>
+        <span></span><button data-dvd="dvd_key" data-v="1" title="Down">&#9660;</button><span></span>
+      </div>
+    </div>
+    <div class="remote-side">
+      <button data-dvd="dvd_menu" data-v="3" id="dvd-menu-btn" title="The title's menu (root menu)">Menu</button>
+      <button data-dvd="dvd_menu" data-v="2" title="The disc's title menu">Title menu</button>
+      <button data-dvd="dvd_resume" id="dvd-resume-btn" title="Back to where the title was left">Resume</button>
+    </div>
+  </div>
+
+  <div class="card" id="dvd-titles-card" hidden>
+    <h2>Titles</h2>
+    <ol class="tracks" id="dvd-titles"></ol>
+  </div>
+
   <div class="card">
     <div class="row">
       <label for="vol">Volume</label>
@@ -149,7 +190,7 @@ ul.nets .sub { color: var(--dim); font-size: 13px; }
     </div>
   </div>
 
-  <div class="card">
+  <div class="card" id="tracks-card">
     <h2>Tracks</h2>
     <ol class="tracks" id="tracks"></ol>
     <div class="tracks-total" id="tracks-total" hidden><span>Total</span><span class="len" id="tracks-total-len"></span></div>
@@ -163,6 +204,10 @@ ul.nets .sub { color: var(--dim); font-size: 13px; }
         <div class="toggle">
           <span>Autoplay<small>Start playing when a disc is loaded</small></span>
           <input type="checkbox" id="autoplay">
+        </div>
+        <div class="toggle" id="deint-row" hidden style="margin-top:12px">
+          <span>Deinterlace video<small>DVD: blend the two fields of interlaced pictures (no combing on motion)</small></span>
+          <input type="checkbox" id="deint">
         </div>
       </section>
 
@@ -323,7 +368,8 @@ function render(s) {
   $("fill").style.width = (disc && s.len ? Math.min(100, 100 * s.pos / s.len) : 0) + "%";
   $("bar").classList.toggle("disabled", !disc);
   $("playicon").setAttribute("d", s.state === "playing" ? ICON_PAUSE : ICON_PLAY);
-  document.querySelectorAll(".transport button").forEach(b => { b.disabled = !disc && b.dataset.cmd !== "eject"; });
+  document.querySelectorAll("#cd-card .transport button").forEach(b => { b.disabled = !disc && b.dataset.cmd !== "eject"; });
+  renderDvd(s.dvd);
 
   if (!volDragging && !volTimer) { $("vol").value = s.volume; $("volv").textContent = s.volume + "%"; }
   $("buf").textContent = s.buffer + "%";
@@ -440,6 +486,57 @@ function render(s) {
   document.querySelectorAll("#tracks li").forEach(li => li.classList.toggle("current", disc && +li.dataset.n === s.track));
 }
 
+/* DVD (builds with DVD video report "dvd"; with a DVD in the drive its cards replace the CD ones) */
+let dvdKey = "", dvdTitles = [];
+function renderDvd(d) {
+  const on = !!(d && d.disc);
+  $("deint-row").hidden = !d;
+  if (d) $("deint").checked = d.deint;
+  for (const id of ["dvd-card", "dvd-titles-card"]) $(id).hidden = !on;
+  for (const id of ["cd-card", "tracks-card"]) $(id).hidden = on;
+  if (!on) { dvdKey = ""; return; }
+  const title = d.active && !d.menu;
+  $("dvd-label").textContent = d.label || "DVD";
+  $("dvd-title").textContent = !d.active ? "Stopped" : d.menu ? "Menu" : `Title ${d.title}`;
+  $("dvd-chap").textContent = title ? `Chapter ${d.chapter} / ${d.chapters}` : "";
+  $("dvd-state").textContent = !d.active ? "" : d.paused ? "Paused" : "Playing";
+  $("dvd-pos").textContent = title ? mmss(d.pos) : "--:--";
+  $("dvd-len").textContent = title ? mmss(d.len) : "--:--";
+  $("dvd-fill").style.width = (title && d.len ? Math.min(100, 100 * d.pos / d.len) : 0) + "%";
+  $("dvd-bar").classList.toggle("disabled", !title);
+  $("dvd-playicon").setAttribute("d", d.active && !d.paused ? ICON_PAUSE : ICON_PLAY);
+  document.querySelectorAll("#dvd-transport [data-title]").forEach(b => { b.disabled = !title; });
+  $("dvd-remote").hidden = !(d.active && d.menu && d.buttons > 0);
+  $("dvd-resume-btn").disabled = !(d.active && d.menu && d.resume);
+  $("dvd-menu-btn").disabled = !d.active;
+  const key = `${d.label}/${d.titles}`;
+  if (key !== dvdKey) { dvdKey = key; loadDvdTitles(); }
+  document.querySelectorAll("#dvd-titles li").forEach(li => li.classList.toggle("current", title && +li.dataset.n === d.title));
+}
+
+async function loadDvdTitles() {
+  try { dvdTitles = (await (await fetch("/api/dvd", {cache: "no-store"})).json()).titles || []; }
+  catch (e) { dvdKey = ""; return; }
+  /* the longest title is the main feature */
+  const main = dvdTitles.reduce((m, t) => t.duration_ms > (m ? m.duration_ms : -1) ? t : m, null);
+  $("dvd-titles").replaceChildren(...dvdTitles.map(t => {
+    const li = document.createElement("li");
+    li.dataset.n = t.n;
+    const n = document.createElement("span"); n.className = "n"; n.textContent = t.n;
+    const name = document.createElement("span");
+    name.textContent = (t === main ? "Main title" : `Title ${t.n}`);
+    const sub = document.createElement("span"); sub.className = "sub";
+    sub.textContent = `${t.chapters} chapter${t.chapters === 1 ? "" : "s"}` + (t.angles > 1 ? `, ${t.angles} angles` : "");
+    name.append(sub);
+    const len = document.createElement("span"); len.className = "len"; len.textContent = hmmss(Math.round(t.duration_ms / 1000));
+    li.append(n, name, len);
+    li.onclick = () => cmd("dvd_title", t.n);
+    return li;
+  }));
+}
+
+const hmmss = s => s >= 3600 ? Math.floor(s / 3600) + ":" + mmss(s % 3600) : mmss(s);
+
 async function loadTracks() {
   let list = [];
   if (discKey) {
@@ -499,7 +596,15 @@ function showMetaMsg(text, ms = 15000) {
   }
 }
 
-document.querySelectorAll(".transport button").forEach(b => b.onclick = () => cmd(b.dataset.cmd, b.dataset.v));
+document.querySelectorAll("#cd-card .transport button").forEach(b => b.onclick = () => cmd(b.dataset.cmd, b.dataset.v));
+document.querySelectorAll("#dvd-card button").forEach(b => b.onclick = () => cmd(b.dataset.dvd || b.dataset.cmd, b.dataset.v));
+$("dvd-bar").addEventListener("click", e => {
+  const d = st && st.dvd;
+  if (!d || !d.active || d.menu || !d.len) return;
+  const r = $("dvd-bar").getBoundingClientRect();
+  cmd("dvd_seek", Math.round(d.len * Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))));
+});
+$("deint").addEventListener("change", e => cmd("deint", e.target.checked ? 1 : 0));
 $("bar").addEventListener("click", e => {
   if (!st || st.state === "nodisc" || !st.len) return;
   const r = $("bar").getBoundingClientRect();

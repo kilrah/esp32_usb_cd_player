@@ -35,8 +35,12 @@
 #include "dvd_audio.h"
 #include "dvd_vm.h"
 #include "dvd_menu.h"
+#include "nvs.h"
 
 static const char *TAG = "video";
+
+#define NVS_NAMESPACE "video"
+#define NVS_KEY_DEINT "deint"
 
 #define PACK          2048
 #define CHUNK_PACKS   32
@@ -1647,8 +1651,91 @@ void video_overlay_changed(void)
     V.ov_gen++;
 }
 
+static int8_t s_deint = -1; /* -1: not read from NVS yet */
+
+bool video_get_deint(void)
+{
+    if (s_deint < 0) {
+        uint8_t v = 1; /* default: on */
+        nvs_handle_t h;
+        if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+            nvs_get_u8(h, NVS_KEY_DEINT, &v);
+            nvs_close(h);
+        }
+        s_deint = v != 0;
+        V.no_deint = !s_deint;
+    }
+    return s_deint;
+}
+
+/* Called from the web server and LVGL tasks (internal RAM stacks: writing flash is fine) */
+void video_set_deint(bool on)
+{
+    s_deint = on;
+    V.no_deint = !on;
+    V.ov_gen++; /* a paused picture is drawn again */
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(h, NVS_KEY_DEINT, on);
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Saving the deinterlace setting failed: %s", esp_err_to_name(err));
+    }
+}
+
+esp_err_t video_web_cmd(const char *c, int v)
+{
+    video_state_t st;
+    video_get_state(&st);
+    const bool title = st.active && !st.menu;
+    if (!strcmp(c, "deint")) {
+        video_set_deint(v != 0);
+    } else if (!strcmp(c, "dvd_play")) {
+        return video_cmd(st.active ? VCMD_PAUSE : VCMD_FIRST_PLAY, 0, 0); /* play/pause, or start the disc */
+    } else if (!strcmp(c, "dvd_stop")) {
+        return video_cmd(VCMD_STOP, 0, 0);
+    } else if (!strcmp(c, "dvd_title")) {
+        return video_cmd(VCMD_PLAY_TITLE, v, 0);
+    } else if (!strcmp(c, "dvd_chapter")) {
+        return title ? video_cmd(VCMD_PLAY_CHAPTER, st.title, v) : ESP_ERR_INVALID_STATE;
+    } else if (!strcmp(c, "dvd_prev")) { /* as the screen: restart the chapter if more than 3 s in */
+        if (!title) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        bool restart = st.pos_ms > video_chapter_start(st.chapter) + 3000 || st.chapter <= 1;
+        return video_cmd(VCMD_PLAY_CHAPTER, st.title, restart ? st.chapter : st.chapter - 1);
+    } else if (!strcmp(c, "dvd_next")) {
+        return title && st.chapter < st.chapters ? video_cmd(VCMD_PLAY_CHAPTER, st.title, st.chapter + 1)
+                                                 : ESP_ERR_INVALID_STATE;
+    } else if (!strcmp(c, "dvd_seek") || !strcmp(c, "dvd_skip")) {
+        if (!title) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        int64_t ms = c[4] == 's' && c[5] == 'e' ? (int64_t)v * 1000 : (int64_t)st.pos_ms + (int64_t)v * 1000;
+        ms = ms < 0 ? 0 : ms >= st.duration_ms ? (st.duration_ms > 1000 ? st.duration_ms - 1000 : 0) : ms;
+        return video_cmd(VCMD_SEEK, 0, (uint32_t)ms);
+    } else if (!strcmp(c, "dvd_menu")) {
+        return video_cmd(VCMD_MENU, v == DVD_MENU_TITLE ? DVD_MENU_TITLE : DVD_MENU_ROOT, 0);
+    } else if (!strcmp(c, "dvd_resume")) {
+        return video_cmd(VCMD_RESUME, 0, 0);
+    } else if (!strcmp(c, "dvd_key")) {
+        return v >= 0 && v <= VIDEO_KEY_ENTER ? video_cmd(VCMD_KEY, v, 0) : ESP_ERR_INVALID_ARG;
+    } else if (!strcmp(c, "dvd_btn")) {
+        return video_cmd(VCMD_BUTTON, v, 0);
+    } else {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    return ESP_OK;
+}
+
 void video_disc_mounted(void)
 {
+    video_get_deint(); /* main task: the setting is read from NVS before any playback */
     atapi_fs_handle_t fs = disc_fs_get();
     if (!fs) {
         return;
@@ -2077,8 +2164,7 @@ esp_err_t video_handler(httpd_req_t *req)
     }
     char deint[4] = "";
     if (httpd_query_key_value(q, "deint", deint, sizeof(deint)) == ESP_OK) {
-        V.no_deint = deint[0] == '0'; /* at once */
-        V.ov_gen++;                   /* a paused picture is drawn again */
+        video_set_deint(deint[0] != '0'); /* at once (a paused picture is drawn again), stored */
     }
     char pause[4] = "";
     if (httpd_query_key_value(q, "pause", pause, sizeof(pause)) == ESP_OK) {

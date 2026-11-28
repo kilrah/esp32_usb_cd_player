@@ -69,5 +69,12 @@ const dvd_disc_t *video_dvd(void);
 /** Stop playback and wait for it (before the disc is unmounted) */
 void video_stop_wait(void);
 
+/** Deinterlacing of interlaced pictures (stored in NVS, default on) */
+bool video_get_deint(void);
+void video_set_deint(bool on);
+
+/** Web UI commands (POST /api/cmd?c=dvd_*|deint&v=): queued like the screen's; ESP_ERR_NOT_SUPPORTED: unknown */
+esp_err_t video_web_cmd(const char *c, int v);
+
 /** GET /api/dvd: title list of the DVD in the drive */
 esp_err_t dvd_handler(httpd_req_t *req);

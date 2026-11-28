@@ -110,6 +110,21 @@ allocation length is exact, as the JMicron bridge needs).
   it, it hides after 4 s (not while paused). Previous chapter (restarts the chapter after 3 s), -30 s, play/pause,
   +30 s, next chapter, stop, menu (in a title: the root menu; in a menu: resume), seek bar, volume.
 
+## Web UI ([main/web/index.html](../main/web/index.html))
+
+With a DVD in the drive, a DVD card replaces the CD card and track list: label, state (Stopped / Menu / Title n,
+chapter), seek bar, transport (previous / next chapter, -30 / +30 s, Play = the disc's first play, then play / pause,
+stop, eject), Menu (root), Title menu and Resume, and while a menu with buttons is up, arrows and OK. The title list
+(the longest one labelled "Main title") starts a title directly. Settings has "Deinterlace video" (also in the
+on-screen settings, Player page; stored in NVS, namespace `video`, default on).
+
+`/api/status` has a `dvd` object on builds with DVD video (the page hides the DVD parts without it):
+`{"disc", "label", "titles", "active", "menu", "paused", "title", "chapter", "chapters", "pos", "len"` (s)`,
+"buttons", "resume", "deint"}`. Commands (`POST /api/cmd?c=...&v=...`, queued like the screen's): `dvd_play`
+(first play, or play / pause), `dvd_stop`, `dvd_title&v=n`, `dvd_chapter&v=n`, `dvd_prev`, `dvd_next`,
+`dvd_seek&v=s`, `dvd_skip&v=±s`, `dvd_menu&v=3|2` (root / title), `dvd_resume`, `dvd_key&v=0-4` (up, down, left,
+right, OK), `dvd_btn&v=n`, `deint&v=0|1`. Chapter and seek commands answer 400 in a menu or when stopped.
+
 ## Web API (test / debug)
 
 | Request | |
@@ -126,7 +141,7 @@ allocation length is exact, as the JMicron bridge needs).
 | `GET /api/video?dump=packed\|fb` | After a stop: the last picture (PPA input) or the frame buffer |
 | `GET /api/video?dump=screen` | The frame buffer on screen, also while playing (RGB565 1024x600). Copied first: streaming the buffer itself took ~1 s while the display redrew it, so captures were stacks of bands from successive pictures (not a decoding fault) |
 | `GET /api/video?mt=0\|1` | Slices on one core / both cores (default), from the next start; the stats show `worker_busy` and `slices_on_worker` |
-| `GET /api/video?deint=0\|1` | Interlaced pictures woven / deinterlaced (default), at once (a paused picture is drawn again); the stats show `deinterlaced_pct` |
+| `GET /api/video?deint=0\|1` | Interlaced pictures woven / deinterlaced (default), at once (a paused picture is drawn again), stored like the setting; the stats show `deinterlaced_pct` |
 | `GET /api/video?pause=1` | Play / pause toggle (test: compare a paused picture with `deint=0` and `deint=1`) |
 | `GET /api/video?membench=1` | PSRAM memcpy throughput |
 | `GET /api/video?cpu=<ms>` | CPU load per task and per core over the window (FreeRTOS run time stats, enabled in `sdkconfig.defaults.esp32p4`) |
