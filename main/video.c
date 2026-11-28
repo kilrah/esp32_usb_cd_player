@@ -814,6 +814,7 @@ static struct {
     uint32_t free_at[3];     /* refresh count from which buffer i is certainly not scanned any more */
     uint32_t ov_seen;        /* overlay generation in the picture on screen */
     bool ov_in[3];           /* buffer i has the overlay in it (also over the borders around the picture) */
+    int16_t rect[3][4];      /* picture rectangle last drawn into buffer i: outside it, the buffer is black */
 } D;
 
 /** Black rows (the bar's, over the borders the picture doesn't cover) */
@@ -838,6 +839,13 @@ static int compose(const frame_t *f)
     int back = (D.shown + 1) % 3;
     wait_refresh(D.free_at[back]);
     bool ov = V.ov_visible && V.ov_buf;
+    const int16_t rect[4] = {V.out_x, V.out_y, V.out_w, V.out_h};
+    if (memcmp(rect, D.rect[back], sizeof(rect)) != 0) {
+        /* another picture size or aspect (a 4:3 title after a 16:9 menu): the borders still hold old pictures */
+        clear_screen(D.fbs[back]);
+        memcpy(D.rect[back], rect, sizeof(rect));
+        D.ov_in[back] = false;
+    }
     if (!ov && D.ov_in[back]) {
         clear_rows(D.fbs[back], V.ov_y, V.ov_h); /* the picture doesn't cover the borders: remove the old bar */
     }
@@ -873,6 +881,7 @@ static void display_task(void *arg)
             clear_screen(D.fbs[i]);
             D.free_at[i] = 0;
             D.ov_in[i] = false;
+            memset(D.rect[i], 0, sizeof(D.rect[i]));
         }
         D.shown = 0;
     } /* else the last picture stays on screen until the first new one */
