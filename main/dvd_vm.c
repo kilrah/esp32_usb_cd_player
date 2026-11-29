@@ -525,9 +525,16 @@ static dvd_vm_out_t process(link_t l)
     case LinkTailPGC: return play_post();
     case LinkRSM: return resume();
     case LinkPGCN: return jump_pgcn(l.d1);
-    case LinkPTTN:
+    case LinkPTTN: {
+        /* as libdvdnav: the chapter's program, without the pre commands (a jump runs them). Running them looped
+         * on FIREFLY_D1's title 10, whose pre commands link to its chapter 2 */
         set_button(l.d2);
-        return PGC->domain == DVD_DOM_TT ? jump_tt(M.sprm[4], l.d1) : out(DVD_VM_NONE);
+        int pgn;
+        if (PGC->domain != DVD_DOM_TT || !set_tt(M.sprm[4], l.d1, &pgn)) {
+            return out(DVD_VM_NONE);
+        }
+        return play_pg(pgn);
+    }
     case LinkPGN: set_button(l.d2); return play_pg(l.d1);
     case LinkCN: set_button(l.d2); return play_cell(l.d1);
     case Exit: return out(DVD_VM_STOP);

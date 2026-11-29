@@ -16,7 +16,7 @@ esp_err_t video_start(const char *path, bool fast);
 void video_stop(void);
 esp_err_t video_handler(httpd_req_t *req);
 
-/** DVD title playback: from a time (ms) or a chapter (1-based) */
+/** DVD title playback: from a time (ms) or a chapter (1-based). Queued (video_cmd): errors are only logged */
 esp_err_t video_play_title(int title, uint32_t ms);
 esp_err_t video_play_chapter(int title, int chapter);
 

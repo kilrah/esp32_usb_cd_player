@@ -67,7 +67,11 @@ with heavy content.
   layouts as in libdvdnav's decoder), links, jumps, CallSS with a resume point, RSM. Each entry point (first play,
   title, menu key, resume, button, cell end) runs until there is something to play, a still or the end. The VM loads
   PGCs into a second buffer, so the playing one is untouched until the pipeline has stopped (a button that only sets
-  a register doesn't interrupt anything).
+  a register doesn't interrupt anything). Links (LinkPTTN, LinkPGN, LinkCN) go to a program / cell without the PGC's
+  pre commands, jumps run them (as libdvdnav): FIREFLY_D1's title 10 links from its pre commands to its own chapter
+  2, and running them again looped. Links are followed recursively, at most 64 (then playback stops); the VM only
+  runs on the `vcmd` task (24 KB stack in PSRAM: ~19 links overflowed the 4 KB it had, a stack protection fault
+  instead of the depth limit), also for `api/video?title=` (queued, no longer run on the web server's 6 KB).
 - **Playback by cells:** a stream plays up to the next cell that needs the VM (still time or cell command) or the
   end of the PGC. At the end of the stream the display keeps the last picture (the overlays still follow) and the
   VM decides: still (255 = until a button), cell command, next cell, PGC still, post commands. A new PGC continues
@@ -112,7 +116,26 @@ allocation length is exact, as the JMicron bridge needs).
   its VOB set's key; the reader descrambles the sectors whose PES scrambling flag is set, before the demux.
 - Without authentication the drive refuses scrambled sectors: sense 05/6F/03 ("read of scrambled sector without
   authentication") on the first one. A region mismatch shows as no title key / ASF 0 (logged with the disc's and
-  the drive's region masks); changing the drive's region is left to the user (it has a limited number of changes).
+  the drive's region masks and the drive's user changes / vendor resets left); changing the drive's region is left
+  to the user (it has a limited number of changes).
+- **Region refusals: title keys cracked** (as libdvdcss / VLC). A drive with no region set (RPC state 0, mask
+  ff) or set to another region gives the disc key, but refuses every title key (sense 05/6F/04), and the refusal
+  resets the authentication: from then on every scrambled sector read fails with 05/6F/03. So after the first
+  refusal (`css.refused`): read sector 0, authenticate again with the disc key (ASF 1: the drive reads scrambled
+  sectors again, whatever its region), never ask for a title key again, and crack each VOB set's key from its
+  sectors (`dvd_css_crack_key()`, libdvdcss's `CrackTitleKey`/`AttackPattern`/`RecoverTitleKey`: a repeating
+  pattern before the scrambled part at 0x80 is taken as plain text). Stops at the first key found, at a non-MPEG
+  sector (end of the VOB set), or after 2000 sectors without a scrambled one (not scrambled). FIREFLY_D1 (region
+  1) in a drive with no region set: 15 VOB sets, all cracked in ~6 s (most within 3-425 sectors, the two big menu
+  sets ~1.5 s each), menus and titles play cleanly. The reader also authenticates again once per stream if a read
+  fails with 05/6F.
+- **When CSS fails anyway** (no ASF after the disc key, no disc key, a key not cracked within 16384 sectors):
+  `dvd_css_problem()` gives the reason ("A CSS title key couldn't be recovered (the drive has no DVD region set)",
+  "The drive won't read scrambled sectors: region 2 disc, the drive is set to region 1"), shown on the DVD screen
+  (under Play), in the web UI's DVD card and as `dvd.error` in `/api/status`. A read refused with 05/6F, or a
+  scrambled sector in a VOB set without a key (fed to the decoder, they gave a few garbage frames), stops playback
+  with that message instead of ending the cell: the VM then looped on a menu whose cell command links back to
+  itself, twice a second, forever (seen as a lock-up).
 - Tested with a region 2 disc (all 3 VOB sets scrambled) in a drive set to region 2: keys at boot in ~0.4 s,
   descrambling ~3 % of core 0 at 1 MB/s.
 
@@ -121,7 +144,10 @@ allocation length is exact, as the JMicron bridge needs).
 - DVD in the drive: a DVD screen over the player (label, title count, main title = longest, Play = the disc's first
   play and menus, the title list = a title directly, eject, settings).
 - Menus: a tap on a button activates it; a tap elsewhere does nothing (a long press shows the bar, for stop and
-  volume). The bar hides when a menu starts.
+  volume). The bar hides when a menu starts. Button rectangles are often only the highlight (FIREFLY_D1's episode
+  menus: a ~43x40 arrow beside each line of text), so a tap outside every button takes the one on the same row
+  (`dvd_menu_hit()`: tap within its height ±8 video pixels and 240 to the side; nearest vertical centre, then
+  nearest horizontally).
 - Playing: LVGL runs on its own screen, its flush callback swapped so the bar's rows go into an overlay buffer
   instead of the panel; the display task blends it (alpha 215) over the video while shown. A tap shows / hides
   it, it hides after 4 s (not while paused). Previous chapter (restarts the chapter after 3 s), -30 s, play/pause,
@@ -193,7 +219,9 @@ pictures per second on the V3 with the conversion on core 0.
 
 ## Not done
 
-- CSS without a drive authentication (title key cracking from scrambled sectors), drives of another region.
+- CSS with drives that won't authenticate at all, or won't read scrambled sectors after the disc key (ASF 0): an
+  RPC-2 drive set to another region may do that, where one with no region set doesn't. Title keys are cracked
+  from the sectors, but the sectors have to be readable.
 - Subtitles (subpictures are only shown in menus), angle selection (angle 1 is played),
   audio / subtitle stream selection from the UI (the VM's audio stream, else the first available one, is played).
 - VM: navigation timer (SPRM 9/10, logged), parental management, VOBU stills, highlight time windows (a button

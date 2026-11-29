@@ -90,6 +90,7 @@ typedef struct {
     uint8_t key_vtsm[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
     uint8_t key_tt[DVD_MAX_VTS + 1][DVD_KEY_SIZE];
     uint8_t key_known[DVD_MAX_VTS + 1]; /* bit 0: title key, bit 1: menu key */
+    char css_msg[96];                   /* why scrambled sectors can't be played (region), "" if they can */
 } dvd_disc_t;
 
 /** A program chain ready to play */

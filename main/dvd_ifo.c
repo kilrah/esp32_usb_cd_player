@@ -476,16 +476,37 @@ static void title_durations(dvd_disc_t *disc, int vts)
     disc->info_gen++;
 }
 
+/* Title key cracking reads at most this many sectors of a VOB set (32 MB; libdvdcss: the whole VOB set, found
+ * within the first few hundred in practice) */
+#define CSS_CRACK_MAX_SECTORS 16384
+
+/**
+ * Title key of the VOB set at sector @p lba: asked from the drive, or cracked from its scrambled sectors once the
+ * drive has refused one (no region set / another region: libdvdcss does the same). Failing both: css_msg
+ */
+static void css_title_key(dvd_disc_t *disc, atapi_host_device_handle_t dev, uint32_t lba, uint8_t key[DVD_KEY_SIZE])
+{
+    esp_err_t err = dvd_css_title_key(dev, &disc->css, lba, key);
+    if (err == ESP_ERR_NOT_ALLOWED) {
+        err = dvd_css_crack_key(dev, &disc->css, lba, CSS_CRACK_MAX_SECTORS, key);
+    }
+    if (err != ESP_OK && !disc->css_msg[0]) {
+        dvd_css_problem(&disc->css, disc->css_msg, sizeof(disc->css_msg));
+        ESP_LOGW(TAG, "CSS: %s", disc->css_msg);
+        disc->info_gen++; /* the DVD screen and the web page show it */
+    }
+}
+
 /** CSS key of a VOB set of title set @p vts (cached IFO) or of the VMG menus (vts 0): fetched once */
 static void css_key(dvd_disc_t *disc, int vts, bool menu)
 {
     atapi_host_device_handle_t dev = disc_fs_device();
     if (!disc->css.ok || !dev) {
-        return;
+        return; /* all zeros: a scrambled sector then stops the stream with css_msg */
     }
     if (vts == 0) {
         if (!(disc->key_known[0] & 2) && be32(disc->vmg + 0xC0)) {
-            dvd_css_title_key(dev, &disc->css, disc->vmg_lba + be32(disc->vmg + 0xC0), disc->key_vmgm);
+            css_title_key(disc, dev, disc->vmg_lba + be32(disc->vmg + 0xC0), disc->key_vmgm);
         }
         disc->key_known[0] |= 2;
         return;
@@ -496,7 +517,7 @@ static void css_key(dvd_disc_t *disc, int vts, bool menu)
     }
     uint32_t off = be32(disc->vts[vts] + (menu ? 0xC0 : 0xC4));
     if (off) {
-        dvd_css_title_key(dev, &disc->css, disc->vts_lba[vts] + off, menu ? disc->key_vtsm[vts] : disc->key_tt[vts]);
+        css_title_key(disc, dev, disc->vts_lba[vts] + off, menu ? disc->key_vtsm[vts] : disc->key_tt[vts]);
     }
     disc->key_known[vts] |= bit;
 }
@@ -758,10 +779,12 @@ static esp_err_t open_locked(atapi_fs_handle_t fs, dvd_disc_t *disc)
 
     /* the rest is loaded in the background (dvd_load_next) or when needed */
     atapi_host_device_handle_t dev = disc_fs_device();
+    disc->css_msg[0] = '\0';
     if (dev && dvd_css_open(dev, &disc->css) == ESP_OK && disc->css.ok) {
         css_key(disc, 0, true); /* VMG menus: first play usually starts there */
     } else if (disc->css.css) {
-        ESP_LOGW(TAG, "CSS disc without keys: scrambled sectors can't be played");
+        dvd_css_problem(&disc->css, disc->css_msg, sizeof(disc->css_msg));
+        ESP_LOGW(TAG, "CSS disc without keys: %s", disc->css_msg);
     }
     ESP_LOGI(TAG, "DVD \"%s\": %d titles, %d title sets, first play PGC %s%s", disc->label, disc->n_titles,
              disc->n_vts, be32(vmg.data + 0x84) ? "yes" : "no", disc->css.css ? ", CSS" : "");

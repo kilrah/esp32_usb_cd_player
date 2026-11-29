@@ -112,6 +112,8 @@ static struct {
     int end_cell;           /* last cell this stream plays: the next one needs the VM (still, cell command, end) */
     volatile uint32_t play_gen; /* incremented at every start: tells a stale end of stream event apart */
     volatile bool eos;      /* the stream has ended: the last picture is held */
+    volatile bool css_stop; /* the stream ended on scrambled sectors that can't be read or descrambled (region):
+                             * playback stops instead of the VM going on (a looping menu retried forever) */
     volatile bool dec_done; /* the decoder has queued its last picture (short streams: the pre-roll ends) */
     bool still_pending;     /* a timed still: the VM continues at still_until */
     int64_t still_until;
@@ -262,6 +264,27 @@ static void feed_audio(const uint8_t *buf, uint32_t len)
     }
 }
 
+/** A sector is a pack whose PES packet has its scrambling control bits set (navigation packs: system header) */
+static bool pack_scrambled(const uint8_t *sec)
+{
+    return sec[0] == 0 && sec[1] == 0 && sec[2] == 1 && sec[3] == 0xBA && sec[0x11] != 0xBB && (sec[0x14] & 0x30);
+}
+
+/** Scrambled sectors this stream can't play: stop playback with the reason (shown on the DVD screen) */
+static void css_stop(const char *what, uint32_t lba)
+{
+    dvd_disc_t *d = V.disc;
+    if (d && !d->css_msg[0] && !dvd_css_problem(&d->css, d->css_msg, sizeof(d->css_msg))) {
+        strlcpy(d->css_msg, "Scrambled sectors without a CSS key: they can't play", sizeof(d->css_msg));
+    }
+    if (d) {
+        d->info_gen++; /* the DVD screen and the web page show it */
+    }
+    snprintf(V.error, sizeof(V.error), "%s at LBA %"PRIu32": %s", what, lba, d ? d->css_msg : "CSS");
+    ESP_LOGW(TAG, "%s", V.error);
+    V.css_stop = true;
+}
+
 /** Title playback: read the cells from the start position, sector ranges straight from the drive */
 static void read_title(void)
 {
@@ -269,6 +292,7 @@ static void read_title(void)
     int cell = V.start_cell;
     uint32_t lba = V.start_lba;
     esp_err_t err = ESP_OK;
+    bool reauth = false;
     while (!V.stop && cell <= V.end_cell) {
         const dvd_cell_t *c = &V.title->cells[cell];
         if (lba > c->last_lba) {
@@ -283,14 +307,35 @@ static void read_title(void)
         }
         uint32_t n = MIN((uint32_t)CHUNK_PACKS, c->last_lba - lba + 1);
         err = atapi_host_read_data(dev, lba, n, ch.data);
+        if (err != ESP_OK && dvd_css_sense(dev) && !reauth && V.disc && V.disc->css.ok) {
+            /* 05/6F/03: the drive lost the authentication (a refused key resets it): once per stream */
+            reauth = true;
+            if (dvd_css_reauth(dev, &V.disc->css) == ESP_OK) {
+                err = atapi_host_read_data(dev, lba, n, ch.data);
+            }
+        }
         if (err != ESP_OK) {
-            snprintf(V.error, sizeof(V.error), "read LBA %"PRIu32": %s", lba, esp_err_to_name(err));
+            if (dvd_css_sense(dev)) {
+                css_stop("Read refused", lba); /* 05/6F/03: scrambled sector, no authentication */
+            } else {
+                snprintf(V.error, sizeof(V.error), "read LBA %"PRIu32": %s", lba, esp_err_to_name(err));
+            }
             xQueueSend(V.free_chunks, &ch, 0);
             break;
         }
         ch.len = n * PACK;
         ch.cell = cell;
-        if (V.title->scrambled) {
+        if (!V.title->scrambled) {
+            uint32_t i = 0;
+            while (i < n && !pack_scrambled(ch.data + i * PACK)) {
+                i++;
+            }
+            if (i < n) {
+                css_stop("Scrambled sector", lba + i); /* no key: the decoder would only show garbage */
+                xQueueSend(V.free_chunks, &ch, 0);
+                break;
+            }
+        } else {
             int64_t t0 = esp_timer_get_time();
             for (uint32_t i = 0; i < n; i++) {
                 dvd_css_descramble(V.title->key, ch.data + i * PACK); /* CSS: before the demux */
@@ -1506,10 +1551,7 @@ static esp_err_t play_title_locked(int title, uint32_t ms)
 
 esp_err_t video_play_title(int title, uint32_t ms)
 {
-    ctl_lock();
-    esp_err_t err = play_title_locked(title, ms);
-    ctl_unlock();
-    return err;
+    return video_cmd(VCMD_PLAY_TITLE, title, ms); /* the VM runs on the command task's stack (deep link chains) */
 }
 
 static esp_err_t play_chapter_locked(int title, int chapter)
@@ -1525,10 +1567,7 @@ static esp_err_t play_chapter_locked(int title, int chapter)
 
 esp_err_t video_play_chapter(int title, int chapter)
 {
-    ctl_lock();
-    esp_err_t err = play_chapter_locked(title, chapter);
-    ctl_unlock();
-    return err;
+    return video_cmd(VCMD_PLAY_CHAPTER, title, chapter);
 }
 
 /** Start the disc like a player: first play PGC, then whatever the disc's commands say (menus) */
@@ -1562,6 +1601,10 @@ typedef struct {
 } vcmd_t;
 
 static QueueHandle_t s_cmd_q;
+
+/* The VM follows links recursively (up to MAX_DEPTH = 64 in dvd_vm.c): ~19 of them overflowed 4 KB (a looping
+ * disc then crashed instead of being stopped by the depth limit). In PSRAM: plenty */
+#define VCMD_STACK (24 * 1024)
 
 static void cmd_task(void *arg)
 {
@@ -1625,7 +1668,9 @@ static void cmd_task(void *arg)
             }
             break;
         case VCMD_EOS:
-            if ((uint32_t)c.a == V.play_gen && V.eos && playing_title()) {
+            if ((uint32_t)c.a == V.play_gen && V.eos && playing_title() && V.css_stop) {
+                stop_and_wait(); /* back to the DVD screen, which shows why */
+            } else if ((uint32_t)c.a == V.play_gen && V.eos && playing_title()) {
                 dvd_vm_set_position(V.pos_ms);
                 err = vm_do(dvd_vm_cell_end(V.end_cell));
             }
@@ -1649,7 +1694,7 @@ esp_err_t video_cmd(video_cmd_t cmd, int a, uint32_t b)
     }
     if (!s_cmd_q) {
         s_cmd_q = xQueueCreate(8, sizeof(vcmd_t));
-        if (!s_cmd_q || xTaskCreatePinnedToCoreWithCaps(cmd_task, "vcmd", 4096, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
+        if (!s_cmd_q || xTaskCreatePinnedToCoreWithCaps(cmd_task, "vcmd", VCMD_STACK, NULL, 4, NULL, 0, MALLOC_CAP_SPIRAM) != pdPASS) {
             return ESP_ERR_NO_MEM;
         }
     }
@@ -1935,6 +1980,7 @@ static esp_err_t start_common(bool fast)
     }
     V.fast = fast;
     V.stop = false;
+    V.css_stop = false;
     V.error[0] = '\0';
     memset(&V.st, 0, sizeof(V.st));
     memset(&V.last, 0, sizeof(V.last));

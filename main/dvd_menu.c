@@ -19,6 +19,8 @@
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
 
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include "freertos/FreeRTOS.h"
@@ -463,6 +465,11 @@ int dvd_menu_selected(void)
     return S.selected;
 }
 
+/* Taps next to a button (video pixels): many discs' button rectangles are only the highlight (an arrow beside the
+ * text: FIREFLY_D1's episode menus), so a tap on the text takes the button on the same row */
+#define HIT_ROW_MARGIN 8    /* above / below the button */
+#define HIT_ROW_REACH  240  /* left / right of it */
+
 int dvd_menu_hit(int x, int y)
 {
     int hit = 0;
@@ -474,6 +481,24 @@ int dvd_menu_hit(int x, int y)
             if (vx >= b->x0 && vx <= b->x1 && vy >= b->y0 && vy <= b->y1) {
                 hit = i + 1;
             }
+        }
+        /* none: the button of this row (vertical centre nearest the tap, then the nearest horizontally) */
+        int best_dy = INT_MAX, best_dx = INT_MAX, near = 0;
+        for (int i = 0; i < S.n_btn && !hit; i++) {
+            const button_t *b = &S.btn[i];
+            int dx = vx < b->x0 ? b->x0 - vx : vx > b->x1 ? vx - b->x1 : 0;
+            int dy = abs(2 * vy - b->y0 - b->y1); /* x2: distance to the centre */
+            if (vy < b->y0 - HIT_ROW_MARGIN || vy > b->y1 + HIT_ROW_MARGIN || dx > HIT_ROW_REACH) {
+                continue;
+            }
+            if (dy < best_dy || (dy == best_dy && dx < best_dx)) {
+                best_dy = dy;
+                best_dx = dx;
+                near = i + 1;
+            }
+        }
+        if (!hit) {
+            hit = near;
         }
     }
     unlock();

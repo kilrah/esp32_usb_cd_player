@@ -144,6 +144,7 @@ ul.nets .sub { color: var(--dim); font-size: 13px; }
   <div class="card" id="dvd-card" hidden>
     <div class="album" id="dvd-label">DVD</div>
     <div class="title" id="dvd-title">Stopped</div>
+    <div id="dvd-msg" style="color: var(--warn); font-size: 14px; margin-top: 6px" hidden></div>
     <div class="meta"><span id="dvd-chap"></span><span id="dvd-state"></span></div>
     <div class="bar disabled" id="dvd-bar" title="Click to seek"><div id="dvd-fill"></div></div>
     <div class="time"><span id="dvd-pos">--:--</span><span id="dvd-len">--:--</span></div>
@@ -498,6 +499,8 @@ function renderDvd(d) {
   const title = d.active && !d.menu;
   $("dvd-label").textContent = d.label || "DVD";
   $("dvd-title").textContent = !d.active ? "Stopped" : d.menu ? "Menu" : `Title ${d.title}`;
+  $("dvd-msg").textContent = d.error || "";
+  $("dvd-msg").hidden = !d.error; /* CSS: why scrambled parts can't play (drive region) */
   $("dvd-chap").textContent = title ? `Chapter ${d.chapter} / ${d.chapters}` : "";
   $("dvd-state").textContent = !d.active ? "" : d.paused ? "Paused" : "Playing";
   $("dvd-pos").textContent = title ? mmss(d.pos) : "--:--";

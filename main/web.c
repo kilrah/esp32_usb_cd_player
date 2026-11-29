@@ -239,6 +239,7 @@ static esp_err_t send_status(httpd_req_t *req)
               vs.pos_ms / 1000, vs.duration_ms / 1000, vs.buttons, vs.can_resume ? "true" : "false",
               video_get_deint() ? "true" : "false");
     jw_kv_str(w, "label", dvd ? dvd->label : "");
+    jw_kv_str(w, "error", dvd ? dvd->css_msg : "");
     jw_printf(w, ",\"info\":%"PRIu32",\"sets\":%d,\"sets_loaded\":%d", dvd ? dvd->info_gen : 0,
               dvd ? dvd->n_vts : 0, dvd ? dvd->vts_loaded : 0);
     jw_raw(w, "}", 1);

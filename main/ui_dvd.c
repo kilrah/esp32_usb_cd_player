@@ -33,7 +33,7 @@
 
 static struct {
     /* title list (main screen) */
-    lv_obj_t *panel, *label, *info, *list, *play;
+    lv_obj_t *panel, *label, *info, *list, *play, *msg;
     int main_title;
     const dvd_disc_t *disc_shown;
     char label_shown[64];
@@ -458,6 +458,7 @@ static void fill_titles(const dvd_disc_t *d)
     snprintf(info, sizeof(info), "DVD-Video\n%d title%s\nMain title %s", d->n_titles, d->n_titles == 1 ? "" : "s",
              dur);
     ui_set_text(U.info, info);
+    ui_set_text(U.msg, d->css_msg); /* CSS: why scrambled parts can't play (drive region) */
 }
 
 void ui_dvd_build(lv_obj_t *scr)
@@ -479,6 +480,9 @@ void ui_dvd_build(lv_obj_t *scr)
     lv_obj_set_height(U.info, LV_SIZE_CONTENT);
     U.play = panel_button(U.panel, 40, 230, 320, 100, LV_SYMBOL_PLAY "  Play", play_cb, 0);
     lv_obj_set_style_bg_color(U.play, UI_COLOR_ACCENT, 0);
+    U.msg = ui_make_label(U.panel, &font_text_20, lv_color_hex(0xffb547), 40, 350, 320);
+    lv_label_set_long_mode(U.msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_height(U.msg, LV_SIZE_CONTENT);
     panel_button(U.panel, 40, 490, 150, 70, LV_SYMBOL_EJECT, eject_cb, 0);
     panel_button(U.panel, 210, 490, 150, 70, LV_SYMBOL_SETTINGS, menu_cb, 0);
 

@@ -20,9 +20,12 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
+#include <sys/param.h>
 #include "esp_check.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "dvd_css.h"
@@ -317,10 +320,14 @@ fail:
     return err;
 }
 
+static esp_err_t disc_key_auth(atapi_host_device_handle_t dev, dvd_css_t *css, bool decrypt);
+
 esp_err_t dvd_css_open(atapi_host_device_handle_t dev, dvd_css_t *css)
 {
     memset(css, 0, sizeof(*css));
     css->rpc_type = -1;
+    css->user_changes = -1;
+    css->vendor_resets = -1;
     uint8_t b[8];
     esp_err_t err = read_structure(dev, 0x01, 0, b, sizeof(b));
     if (err != ESP_OK) {
@@ -333,12 +340,24 @@ esp_err_t dvd_css_open(atapi_host_device_handle_t dev, dvd_css_t *css)
         return ESP_OK;
     }
     if (report_key(dev, 0x08, 0, 0, b, sizeof(b)) == ESP_OK) {
+        /* RPC state: type (bits 7-6), vendor resets left (5-3), user changes left (2-0); region mask */
         css->rpc_type = b[4] >> 6;
+        css->vendor_resets = (b[4] >> 3) & 7;
+        css->user_changes = b[4] & 7;
         css->drive_regions = b[5];
     }
-    ESP_LOGI(TAG, "CSS disc, not for regions mask %02x; drive region state %d, not for %02x", css->disc_regions,
-             css->rpc_type, css->drive_regions);
+    ESP_LOGI(TAG, "CSS disc, not for regions mask %02x; drive region state %d, not for %02x, %d user changes and "
+             "%d vendor resets left", css->disc_regions, css->rpc_type, css->drive_regions, css->user_changes,
+             css->vendor_resets);
+    return disc_key_auth(dev, css, true);
+}
 
+/**
+ * Authentication with the disc key: afterwards the drive reads the scrambled sectors (ASF = 1), whatever its
+ * region. @p decrypt: also decrypt the disc key (css->ok)
+ */
+static esp_err_t disc_key_auth(atapi_host_device_handle_t dev, dvd_css_t *css, bool decrypt)
+{
     int agid;
     uint8_t bus[DVD_KEY_SIZE];
     ESP_RETURN_ON_ERROR(bus_key(dev, &agid, bus), TAG, "bus key");
@@ -347,13 +366,14 @@ esp_err_t dvd_css_open(atapi_host_device_handle_t dev, dvd_css_t *css)
         invalidate_agid(dev, agid);
         return ESP_ERR_NO_MEM;
     }
-    err = read_structure(dev, 0x02, agid, block, 2048 + 4);
+    esp_err_t err = read_structure(dev, 0x02, agid, block, 2048 + 4);
     if (err == ESP_OK && get_asf(dev) != 1) {
         ESP_LOGW(TAG, "Authentication success flag not set after the disc key (region mismatch?)");
         invalidate_agid(dev, agid);
+        css->no_asf = true;
         err = ESP_ERR_INVALID_STATE;
     }
-    if (err == ESP_OK) {
+    if (err == ESP_OK && decrypt) {
         uint8_t *k = block + 4;
         for (int i = 0; i < 2048; i++) {
             k[i] ^= bus[4 - (i % DVD_KEY_SIZE)];
@@ -363,29 +383,55 @@ esp_err_t dvd_css_open(atapi_host_device_handle_t dev, dvd_css_t *css)
             ESP_LOGW(TAG, "No player key decrypts the disc key");
             err = ESP_ERR_NOT_FOUND;
         }
-    } else {
+    } else if (err != ESP_OK) {
         ESP_LOGW(TAG, "Disc key: %s", esp_err_to_name(err));
     }
     heap_caps_free(block);
     return err;
 }
 
-esp_err_t dvd_css_title_key(atapi_host_device_handle_t dev, const dvd_css_t *css, uint32_t lba,
+esp_err_t dvd_css_reauth(atapi_host_device_handle_t dev, dvd_css_t *css)
+{
+    /* as libdvdcss after a refused title key: read an unscrambled sector, then the disc key again */
+    uint8_t *sec = heap_caps_malloc(2048, MALLOC_CAP_SPIRAM);
+    if (!sec) {
+        return ESP_ERR_NO_MEM;
+    }
+    atapi_host_read_data(dev, 0, 1, sec);
+    heap_caps_free(sec);
+    esp_err_t err = disc_key_auth(dev, css, false);
+    ESP_LOGI(TAG, "Drive authenticated again for the scrambled sectors: %s (ASF %d)", esp_err_to_name(err),
+             get_asf(dev));
+    return err;
+}
+
+esp_err_t dvd_css_title_key(atapi_host_device_handle_t dev, dvd_css_t *css, uint32_t lba,
                             uint8_t key[DVD_KEY_SIZE])
 {
     memset(key, 0, DVD_KEY_SIZE);
     if (!css->ok) {
         return ESP_ERR_INVALID_STATE;
     }
+    if (css->refused) {
+        return ESP_ERR_NOT_ALLOWED; /* every request would reset the authentication: crack them instead */
+    }
     int agid;
     uint8_t bus[DVD_KEY_SIZE], b[12];
     ESP_RETURN_ON_ERROR(bus_key(dev, &agid, bus), TAG, "bus key");
     esp_err_t err = report_key(dev, 0x04, agid, lba, b, sizeof(b));
-    int asf = get_asf(dev);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Title key at %"PRIu32": %s (ASF %d, region mismatch?)", lba, esp_err_to_name(err), asf);
+        atapi_sense_t sense = {0};
+        bool region = dvd_css_sense(dev);
+        atapi_host_get_last_sense(dev, &sense);
+        int asf = get_asf(dev);
+        ESP_LOGW(TAG, "Title key at %"PRIu32": %s, sense %X/%02X/%02X (ASF %d%s)", lba, esp_err_to_name(err),
+                 sense.key, sense.asc, sense.ascq, asf, region ? ", refused: region, title keys will be cracked" : "");
         invalidate_agid(dev, agid);
-        return err;
+        if (region) {
+            css->refused = true;
+            dvd_css_reauth(dev, css); /* the refusal reset the ASF: scrambled sectors can't be read until then */
+        }
+        return region ? ESP_ERR_NOT_ALLOWED : err;
     }
     for (int i = 0; i < DVD_KEY_SIZE; i++) {
         key[i] = b[5 + i] ^ bus[4 - (i % DVD_KEY_SIZE)];
@@ -394,6 +440,222 @@ esp_err_t dvd_css_title_key(atapi_host_device_handle_t dev, const dvd_css_t *css
         decrypt_key(0xff, css->disc_key, key, key);
     }
     return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Title key cracking (libdvdcss: RecoverTitleKey by Frank A. Stevenson,    */
+/* AttackPattern from DeCSSPlus, CrackTitleKey)                              */
+/* ------------------------------------------------------------------------ */
+
+/** Key from 10 bytes of cipher text and the guessed plain text; -1: none */
+static int recover_title_key(int start, const uint8_t *crypted, const uint8_t *decrypted, const uint8_t *seed,
+                             uint8_t *key)
+{
+    uint8_t buffer[10];
+    unsigned t1, t2, t3, t4, t5, t6, candidate, i, j;
+    int res = -1;
+    for (i = 0; i < 10; i++) {
+        buffer[i] = p_css_tab1[crypted[i]] ^ decrypted[i];
+    }
+    for (unsigned try = start; try < 0x10000; try++) {
+        t1 = try >> 8 | 0x100;
+        t2 = try & 0xff;
+        t3 = 0;
+        t5 = 0;
+        /* iterate the cipher 4 times to reconstruct LFSR2 */
+        for (i = 0; i < 4; i++) {
+            t4 = p_css_tab2[t2] ^ p_css_tab3[t1];
+            t2 = t1 >> 1;
+            t1 = ((t1 & 1) << 8) ^ t4;
+            t4 = p_css_tab5[t4];
+            t6 = buffer[i];
+            if (t5) {
+                t6 = (t6 + 0xff) & 0x0ff;
+            }
+            if (t6 < t4) {
+                t6 += 0x100;
+            }
+            t6 -= t4;
+            t5 += t6 + t4;
+            t6 = p_css_tab4[t6];
+            t3 = (t3 << 8) | t6;
+            t5 >>= 8;
+        }
+        candidate = t3;
+        /* 6 more times to validate the candidate */
+        for (; i < 10; i++) {
+            t4 = p_css_tab2[t2] ^ p_css_tab3[t1];
+            t2 = t1 >> 1;
+            t1 = ((t1 & 1) << 8) ^ t4;
+            t4 = p_css_tab5[t4];
+            t6 = (((((((t3 >> 3) ^ t3) >> 1) ^ t3) >> 8) ^ t3) >> 5) & 0xff;
+            t3 = (t3 << 8) | t6;
+            t6 = p_css_tab4[t6];
+            t5 += t6 + t4;
+            if ((t5 & 0xff) != buffer[i]) {
+                break;
+            }
+            t5 >>= 8;
+        }
+        if (i == 10) {
+            /* 4 steps back on t3 to the initial state */
+            t3 = candidate;
+            for (i = 0; i < 4; i++) {
+                t1 = t3 & 0xff;
+                t3 = t3 >> 8;
+                for (j = 0; j < 256; j++) {
+                    t3 = (t3 & 0x1ffff) | (j << 17);
+                    t6 = (((((((t3 >> 3) ^ t3) >> 1) ^ t3) >> 8) ^ t3) >> 5) & 0xff;
+                    if (t6 == t1) {
+                        break;
+                    }
+                }
+            }
+            t4 = (t3 >> 1) - 4;
+            for (t5 = 0; t5 < 8; t5++) {
+                if (((t4 + t5) * 2 + 8 - ((t4 + t5) & 7)) == t3) {
+                    key[0] = try >> 8;
+                    key[1] = try & 0xFF;
+                    key[2] = (t4 + t5) & 0xFF;
+                    key[3] = ((t4 + t5) >> 8) & 0xFF;
+                    key[4] = ((t4 + t5) >> 16) & 0xFF;
+                    res = try + 1;
+                }
+            }
+        }
+    }
+    if (res >= 0) {
+        for (i = 0; i < DVD_KEY_SIZE; i++) {
+            key[i] ^= seed[i];
+        }
+    }
+    return res;
+}
+
+/**
+ * A repeating pattern just before the scrambled part (0x80) is guessed to go on into it: plain text for
+ * recover_title_key(). 1: key found
+ */
+static int attack_pattern(const uint8_t *sec, uint8_t *key)
+{
+    unsigned best_plen = 0, best_p = 0;
+    for (unsigned i = 2; i < 0x30; i++) {
+        for (unsigned j = i + 1; j < 0x80 && sec[0x7F - (j % i)] == sec[0x7F - j]; j++) {
+            if (j > best_plen) {
+                best_plen = j;
+                best_p = i;
+            }
+        }
+    }
+    if (best_plen > 3 && best_plen / best_p >= 2) {
+        memset(key, 0, DVD_KEY_SIZE);
+        return recover_title_key(0, &sec[0x80], &sec[0x80 - (best_plen / best_p) * best_p], &sec[0x54], key) >= 0;
+    }
+    return 0;
+}
+
+#define CRACK_CHUNK 16 /* sectors per read */
+
+esp_err_t dvd_css_crack_key(atapi_host_device_handle_t dev, dvd_css_t *css, uint32_t lba, uint32_t max_sectors,
+                            uint8_t key[DVD_KEY_SIZE])
+{
+    memset(key, 0, DVD_KEY_SIZE);
+    uint8_t *buf = heap_caps_malloc(CRACK_CHUNK * 2048, MALLOC_CAP_SPIRAM);
+    if (!buf) {
+        return ESP_ERR_NO_MEM;
+    }
+    int64_t t0 = esp_timer_get_time();
+    uint32_t reads = 0, encrypted = 0;
+    bool found = false, end = false, reauth = false;
+    esp_err_t err = ESP_OK;
+    while (!found && !end && reads < max_sectors) {
+        uint32_t n = MIN((uint32_t)CRACK_CHUNK, max_sectors - reads);
+        err = atapi_host_read_data(dev, lba + reads, n, buf);
+        if (err != ESP_OK) {
+            if (!reauth && dvd_css_sense(dev)) {
+                reauth = true; /* not authenticated (anymore): once */
+                dvd_css_reauth(dev, css);
+                continue;
+            }
+            ESP_LOGW(TAG, "Crack: read at %"PRIu32": %s", lba + reads, esp_err_to_name(err));
+            break;
+        }
+        for (uint32_t i = 0; i < n && !found; i++) {
+            const uint8_t *s = buf + i * 2048;
+            if (s[0] || s[1] || s[2] != 1) {
+                end = true; /* not an MPEG pack: end of the VOB set */
+                break;
+            }
+            reads++;
+            /* scrambling control: not in a system header, padding or private stream 2 */
+            if ((s[0x14] & 0x30) && s[0x11] != 0xBB && s[0x11] != 0xBE && s[0x11] != 0xBF) {
+                encrypted++;
+                uint8_t k[DVD_KEY_SIZE];
+                if (attack_pattern(s, k)) {
+                    memcpy(key, k, DVD_KEY_SIZE);
+                    found = true;
+                }
+            }
+        }
+        if (reads >= 2000 && encrypted == 0) {
+            break; /* as libdvdcss: no scrambled sector in the first 2000 */
+        }
+    }
+    heap_caps_free(buf);
+    ESP_LOGI(TAG, "Title key at %"PRIu32" cracked: %s (%"PRIu32" scrambled of %"PRIu32" sectors read, %lld ms)",
+             lba, found ? "yes" : encrypted ? "no" : "not scrambled", encrypted, reads,
+             (esp_timer_get_time() - t0) / 1000);
+    if (found || (encrypted == 0 && reads > 0)) {
+        return ESP_OK;
+    }
+    return err != ESP_OK ? err : ESP_ERR_NOT_FOUND;
+}
+
+bool dvd_css_sense(atapi_host_device_handle_t dev)
+{
+    atapi_sense_t sense;
+    return atapi_host_get_last_sense(dev, &sense) == ESP_OK && sense.key == 0x05 && sense.asc == 0x6F;
+}
+
+/** Regions (1-8) whose bit is clear in @p mask, as "1" or "2, 4": the regions it does NOT exclude */
+static int region_list(uint8_t mask, char *buf, size_t size)
+{
+    int n = 0;
+    size_t o = 0;
+    buf[0] = '\0';
+    for (int r = 0; r < 8; r++) {
+        if (!(mask & (1u << r))) {
+            o += snprintf(buf + o, o < size ? size - o : 0, "%s%d", n ? ", " : "", r + 1);
+            n++;
+        }
+    }
+    return n;
+}
+
+bool dvd_css_problem(const dvd_css_t *css, char *buf, size_t size)
+{
+    if (!css->css) {
+        return false;
+    }
+    char disc[24], drive[24], why[96];
+    int n_disc = region_list(css->disc_regions, disc, sizeof(disc));
+    int n_drive = region_list(css->drive_regions, drive, sizeof(drive));
+    if (css->rpc_type == 0 || (css->rpc_type > 0 && n_drive == 0)) {
+        snprintf(why, sizeof(why), "the drive has no DVD region set");
+    } else if (css->rpc_type > 0 && !(~css->disc_regions & ~css->drive_regions & 0xFF)) {
+        snprintf(why, sizeof(why), "region %s disc, the drive is set to region %s", n_disc ? disc : "-", drive);
+    } else {
+        why[0] = '\0';
+    }
+    if (css->no_asf) {
+        snprintf(buf, size, "The drive won't read scrambled sectors%s%s", why[0] ? ": " : "", why);
+    } else if (!css->ok) {
+        snprintf(buf, size, "No CSS disc key: scrambled parts can't play");
+    } else {
+        snprintf(buf, size, "A CSS title key couldn't be recovered%s%s%s", why[0] ? " (" : "", why,
+                 why[0] ? ")" : "");
+    }
+    return true;
 }
 
 void dvd_css_descramble(const uint8_t key[DVD_KEY_SIZE], uint8_t *sec)
