@@ -437,16 +437,53 @@ static void print_toc(const atapi_toc_t *toc, const atapi_cd_text_t *cdt)
     printf("\n");
 }
 
+static atapi_toc_t s_toc; /* ~1 KB, also used by same_disc() */
+static uint32_t s_toc_sig; /* toc_signature() of the loaded disc */
+
+/** FNV-1a over the TOC's layout: tells whether a "media changed" event really brought another disc */
+static uint32_t toc_signature(const atapi_toc_t *toc)
+{
+    uint32_t h = 2166136261u;
+    uint32_t v[3] = {toc->leadout_lba, toc->num_tracks, toc->num_sessions};
+    for (int i = -1; i < toc->num_tracks; i++) {
+        if (i >= 0) {
+            const atapi_toc_entry_t *t = &toc->tracks[i];
+            v[0] = t->lba;
+            v[1] = t->end_lba;
+            v[2] = (uint32_t)t->number << 8 | t->control;
+        }
+        const uint8_t *p = (const uint8_t *)v;
+        for (size_t k = 0; k < sizeof(v); k++) {
+            h = (h ^ p[k]) * 16777619u;
+        }
+    }
+    return h;
+}
+
+/**
+ * After a "new media" / "media changed" event with a disc loaded: is it still the same disc? Some drives
+ * (TSSTcorp SH-S182M) report a second new-media event right after the disc was read, and reloading it made
+ * the UI flash back to the CD screen. A real swap goes through an open tray (seen as no medium), so an
+ * identical TOC means the same disc.
+ */
+static bool same_disc(atapi_host_device_handle_t dev)
+{
+    if (atapi_host_read_toc(dev, &s_toc) != ESP_OK) {
+        return false;
+    }
+    return toc_signature(&s_toc) == s_toc_sig;
+}
+
 static bool load_disc(atapi_host_device_handle_t dev)
 {
-    static atapi_toc_t toc; /* ~1 KB */
     player_set_message("Reading disc...");
-    esp_err_t err = atapi_host_read_toc(dev, &toc);
+    esp_err_t err = atapi_host_read_toc(dev, &s_toc);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "READ TOC failed: %s (0x%x)", esp_err_to_name(err), err);
         player_set_message("Cannot read disc");
         return false;
     }
+    s_toc_sig = toc_signature(&s_toc);
 
     atapi_cd_text_t *cdtext = calloc(1, sizeof(*cdtext));
     err = cdtext ? atapi_host_read_cd_text(dev, cdtext) : ESP_ERR_NO_MEM;
@@ -457,12 +494,12 @@ static bool load_disc(atapi_host_device_handle_t dev)
         free(cdtext);
         cdtext = NULL;
     }
-    print_toc(&toc, cdtext);
+    print_toc(&s_toc, cdtext);
 
     bool has_audio = false, has_data = false;
-    for (int i = 0; i < toc.num_tracks; i++) {
-        has_audio |= !atapi_toc_entry_is_data(&toc.tracks[i]);
-        has_data |= atapi_toc_entry_is_data(&toc.tracks[i]);
+    for (int i = 0; i < s_toc.num_tracks; i++) {
+        has_audio |= !atapi_toc_entry_is_data(&s_toc.tracks[i]);
+        has_data |= atapi_toc_entry_is_data(&s_toc.tracks[i]);
     }
     if (has_data) {
         disc_fs_mount(dev); /* data disc, or the data session of an Enhanced CD */
@@ -483,8 +520,8 @@ static bool load_disc(atapi_host_device_handle_t dev)
     }
 
     bool has_cdtext = cdtext != NULL;
-    player_load_disc(&toc, cdtext); /* player owns cdtext now; also sets the read speed */
-    meta_disc_loaded(&toc, has_cdtext); /* cached / online album info and cover */
+    player_load_disc(&s_toc, cdtext); /* player owns cdtext now; also sets the read speed */
+    meta_disc_loaded(&s_toc, has_cdtext); /* cached / online album info and cover */
     if (player_get_autoplay()) { /* start as soon as a disc is loaded (inserted, or present at boot) */
         player_command(PLAYER_CMD_PLAY, 0);
         ESP_LOGI(TAG, "Autoplay");
@@ -696,6 +733,10 @@ void app_main(void)
             ESP_LOGI(TAG, "Eject button pressed");
             eject_toggle();
             continue;
+        }
+        if (media_changed && D.disc_loaded && state == ESP_OK && same_disc(D.dev)) {
+            ESP_LOGI(TAG, "Media event, same disc: kept loaded");
+            media_changed = false;
         }
         if (media_changed && D.disc_loaded) {
             ESP_LOGI(TAG, "Disc changed");

@@ -128,7 +128,10 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
   `dependencies.lock.esp32s31`, delete `managed_components/kilrah__esp_usb_host_atapi`, then build each preset
   (`default`, `p4`, `s31`; `p4v3` shares the esp32p4 lock): only the driver is fetched again, the other locked
   versions stay. Check that the lock diff only changes the driver's `component_hash` and `version` (commit hash)
-  and `manifest_hash`.
+  and `manifest_hash`. A build with `override_path` re-resolves the other dependencies too: it moved
+  `esp_lvgl_port` from 2.9.0 to 2.9.2 in `managed_components` (and in the locks, if they aren't restored). After
+  testing with `override_path`, put the lock files back, delete any `managed_components` copy whose version
+  differs from the lock, and check the lock diff again.
 - **Data discs:** driver 0.2+ reads ISO 9660 / UDF (`usb/atapi_fs.h`); `main/disc_fs.c` mounts it at `/cd` when a
   disc with a data track is loaded and serves `api/cd/ls` / `api/cd/get` (listing, download, read speed). The
   reference data disc was a CD-R with photos (796 files, all SHA-256 identical); a DVD-Video disc mounts as UDF.

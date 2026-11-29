@@ -75,7 +75,7 @@ dependencies:
       type: service
     version: 1.23.1
   kilrah/esp_usb_host_atapi:
-    component_hash: 367b6d8a9367aeffb06867489010bc89322734fd55295935dedec3cd5961bb50
+    component_hash: a9f66e0b803d2b00ea69894e722383319e844ec82cf64866a7555e94c2c37b63
     dependencies:
     - name: idf
       version: '>=6.0'
@@ -91,7 +91,7 @@ dependencies:
     - esp32s3
     - esp32p4
     - esp32s31
-    version: 90b561e43b48c50c78facc47db42e89eb7efd827
+    version: de7cedb0f0dbaf840e780b1542351094ebe67346
   lvgl/lvgl:
     component_hash: 17e68bfd21f0edf4c3ee838e2273da840bf3930e5dbc3bfa6c1190c3aed41f9f
     dependencies: []
@@ -122,6 +122,6 @@ direct_dependencies:
 - kilrah/esp_usb_host_atapi
 - lvgl/lvgl
 - tdisplay_s3
-manifest_hash: 8c31531d4cd5f29f1255120488b196450c6e9e2d78b851c162e1560799a430df
+manifest_hash: 986c4856a0e4659b93626ba52c24f8f55fc4a65516cde660111d55a4ffdb643b
 target: esp32s3
 version: 3.0.0
