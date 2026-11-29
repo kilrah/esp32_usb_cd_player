@@ -83,7 +83,8 @@ typedef struct {
 #define REF_DISP 2
 
 typedef struct {
-    int64_t us_decode, us_demux, us_repack, us_ppa, us_css, us_worker;
+    int64_t us_decode, us_demux, us_repack, us_ppa, us_css, us_worker, us_menu;
+    uint32_t n_menu;   /* menu subpicture blends (us_menu: their time) */
     uint32_t sl_local, sl_remote, interlaced, no_ref;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
     int64_t us_type[4];
@@ -94,6 +95,7 @@ static struct {
     bool no_skip_b;         /* test (api/video?skip=0): never skip B pictures (default: skip when behind) */
     bool no_mt;             /* test (api/video?mt=0): all slices on the decoder's core */
     bool no_deint;          /* api/video?deint=0: interlaced pictures shown woven (as decoded) */
+    bool menu_full;         /* test (api/video?mfull=1): blend the whole menu sprite, not just its bands */
     bool mt_ok;             /* the slice worker (core 0) exists */
     char path[128];
     uint8_t *chunk_mem;
@@ -896,31 +898,48 @@ static void blend_overlay(void *fb)
 static void blend_menu(void *fb)
 {
     const uint32_t *px;
-    int x, y, w, h;
-    if (!dvd_menu_sprite_lock(&px, &x, &y, &w, &h)) {
+    int x, y, w, h, n;
+    const dvd_sprite_band_t *bands;
+    if (!dvd_menu_sprite_lock(&px, &x, &y, &w, &h, &bands, &n)) {
         return;
     }
-    ppa_blend_oper_config_t op = {
-        .in_bg = {
-            .buffer = fb, .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
-            .block_w = w, .block_h = h, .block_offset_x = x, .block_offset_y = y,
-            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
-        },
-        .in_fg = {
-            .buffer = px, .pic_w = w, .pic_h = h, .block_w = w, .block_h = h,
-            .blend_cm = PPA_BLEND_COLOR_MODE_ARGB8888,
-        },
-        .out = {
-            .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
-            .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES, .block_offset_x = x, .block_offset_y = y,
-            .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
-        },
-        .bg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
-        .fg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
-        .mode = PPA_TRANS_MODE_BLOCKING,
-    };
-    esp_err_t err = ppa_do_blend(V.ppa_blend, &op);
+    int64_t t0 = esp_timer_get_time();
+    const dvd_sprite_band_t whole = {0, 0, w, h};
+    if (V.menu_full) { /* test: the whole sprite, as before the bands */
+        bands = &whole;
+        n = 1;
+    }
+    esp_err_t err = ESP_OK;
+    /* Only where the sprite has something: the whole sprite is mostly transparent, and blending all of it
+     * (990x572 ARGB8888 over RGB565, ~4.5 MB of PSRAM traffic) made menu videos stutter */
+    for (int i = 0; i < n && err == ESP_OK; i++) {
+        const dvd_sprite_band_t *b = &bands[i];
+        ppa_blend_oper_config_t op = {
+            .in_bg = {
+                .buffer = fb, .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
+                .block_w = b->w, .block_h = b->h, .block_offset_x = x + b->x, .block_offset_y = y + b->y,
+                .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+            },
+            .in_fg = {
+                .buffer = px, .pic_w = w, .pic_h = h, .block_w = b->w, .block_h = b->h,
+                .block_offset_x = b->x, .block_offset_y = b->y,
+                .blend_cm = PPA_BLEND_COLOR_MODE_ARGB8888,
+            },
+            .out = {
+                .buffer = fb, .buffer_size = BOARD_LCD_H_RES * BOARD_LCD_V_RES * 2,
+                .pic_w = BOARD_LCD_H_RES, .pic_h = BOARD_LCD_V_RES,
+                .block_offset_x = x + b->x, .block_offset_y = y + b->y,
+                .blend_cm = PPA_BLEND_COLOR_MODE_RGB565,
+            },
+            .bg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
+            .fg_alpha_update_mode = PPA_ALPHA_NO_CHANGE,
+            .mode = PPA_TRANS_MODE_BLOCKING,
+        };
+        err = ppa_do_blend(V.ppa_blend, &op);
+    }
     dvd_menu_sprite_unlock();
+    V.st.us_menu += esp_timer_get_time() - t0;
+    V.st.n_menu++;
     if (err != ESP_OK && !V.error[0]) {
         snprintf(V.error, sizeof(V.error), "PPA menu blend: %s", esp_err_to_name(err));
     }
@@ -1962,7 +1981,7 @@ int video_status_json(char *out, size_t cap)
                     "\"audio\":%u,\"av_diff_ms\":%ld,\"av_hold\":%"PRIu32",\"av_advance\":%"PRIu32","
                     "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
                     "\"I\":%"PRIu32",\"P\":%"PRIu32",\"B\":%"PRIu32",\"window\":{\"s\":%.1f,\"dec_fps\":%.1f,"
-                    "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,"
+                    "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,\"menu_ms\":%.1f,"
                     "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"worker_busy\":%.0f,\"slices_on_worker\":%.0f,\"deinterlaced_pct\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
                     V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
@@ -1974,7 +1993,8 @@ int video_status_json(char *out, size_t cap)
                     dec * 1e6 / dt, disp * 1e6 / dt, (s.us_decode - l.us_decode) * 100.0 / dt,
                     (s.us_demux - l.us_demux) * 100.0 / dt,
                     disp ? (s.us_repack - l.us_repack) / 1000.0 / disp : 0.0,
-                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt,
+                    disp ? (s.us_ppa - l.us_ppa) / 1000.0 / disp : 0.0,
+                    s.n_menu != l.n_menu ? (s.us_menu - l.us_menu) / 1000.0 / (s.n_menu - l.n_menu) : 0.0, (s.bytes - l.bytes) * 1e6 / 1024 / dt, (s.us_css - l.us_css) * 100.0 / dt,
                     (s.us_worker - l.us_worker) * 100.0 / dt,
                     (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) ?
                     (s.sl_remote - l.sl_remote) * 100.0 / (s.sl_local + s.sl_remote - l.sl_local - l.sl_remote) : 0.0,
@@ -2213,6 +2233,10 @@ esp_err_t video_handler(httpd_req_t *req)
             mpeg2_idct_copy = idct_copy_check;
             mpeg2_idct_add = idct_add_check;
         }
+    }
+    char mfull[4] = "";
+    if (httpd_query_key_value(q, "mfull", mfull, sizeof(mfull)) == ESP_OK) {
+        V.menu_full = mfull[0] == '1'; /* at once */
     }
     char deint[4] = "";
     if (httpd_query_key_value(q, "deint", deint, sizeof(deint)) == ESP_OK) {

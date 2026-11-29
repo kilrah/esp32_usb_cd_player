@@ -51,6 +51,17 @@ bool dvd_menu_activate(int n, uint8_t cmd[8]);
 /** Button list as JSON (debug) */
 int dvd_menu_json(char *out, size_t cap);
 
-/** For the display: the sprite (ARGB8888, w x h at x, y on screen) under the lock; false if nothing to show */
-bool dvd_menu_sprite_lock(const uint32_t **px, int *x, int *y, int *w, int *h);
+#define DVD_SPRITE_MAX_BANDS 8
+
+/** A rectangle of the sprite (sprite coordinates) that has non-transparent pixels */
+typedef struct {
+    int16_t x, y, w, h;
+} dvd_sprite_band_t;
+
+/**
+ * For the display: the sprite (ARGB8888, w x h at x, y on screen) under the lock; false if nothing to show.
+ * Outside the @p n_bands bands it is fully transparent (n_bands 0: nothing to blend).
+ */
+bool dvd_menu_sprite_lock(const uint32_t **px, int *x, int *y, int *w, int *h, const dvd_sprite_band_t **bands,
+                          int *n_bands);
 void dvd_menu_sprite_unlock(void);

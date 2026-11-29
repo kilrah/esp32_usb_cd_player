@@ -66,6 +66,8 @@ static struct {
     size_t sprite_cap;
     int sx, sy, sw, sh;
     bool sprite_ok;
+    dvd_sprite_band_t band[DVD_SPRITE_MAX_BANDS]; /* where the sprite isn't transparent (sprite coordinates) */
+    int n_bands;
 } S;
 
 static inline uint16_t be16(const uint8_t *p)
@@ -156,16 +158,42 @@ static void render(void)
         int vx = (x0 + x - S.gx) * S.vid_w / S.gw - S.ax;
         xs[x] = vx < 0 ? 0 : vx >= S.aw ? S.aw - 1 : vx;
     }
+    /* Bands of rows with something in them, each with its column range: the display blends only those (the
+     * whole sprite, mostly transparent, took the PPA long enough to make menu videos stutter) */
+    S.n_bands = 0;
+    dvd_sprite_band_t *cur = NULL;
     for (int y = 0; y < h; y++) {
         int vy = (y0 + y - S.gy) * S.vid_h / S.gh - S.ay;
         vy = vy < 0 ? 0 : vy >= S.ah ? S.ah - 1 : vy;
         const uint8_t *src = S.pix + (size_t)vy * S.aw;
         uint32_t *o = S.sprite + (size_t)y * w;
         bool brow = b && vy + S.ay >= b->y0 && vy + S.ay <= b->y1;
+        int lo = w, hi = -1;
         for (int x = 0; x < w; x++) {
             int vx = xs[x];
-            o[x] = (brow && vx + S.ax >= b->x0 && vx + S.ax <= b->x1) ? hl[src[vx]] : nor[src[vx]];
+            uint32_t p = (brow && vx + S.ax >= b->x0 && vx + S.ax <= b->x1) ? hl[src[vx]] : nor[src[vx]];
+            o[x] = p;
+            if (p >> 24) {
+                lo = x < lo ? x : lo;
+                hi = x;
+            }
         }
+        if (hi < 0) {
+            cur = NULL; /* an empty row ends the band */
+            continue;
+        }
+        if (!cur && S.n_bands < DVD_SPRITE_MAX_BANDS) {
+            cur = &S.band[S.n_bands++];
+            *cur = (dvd_sprite_band_t){.x = lo, .y = y, .w = hi - lo + 1, .h = 1};
+            continue;
+        }
+        if (!cur) {
+            cur = &S.band[S.n_bands - 1]; /* out of bands: the last one grows over the gap */
+        }
+        int bx1 = cur->x + cur->w;
+        cur->x = lo < cur->x ? lo : cur->x;
+        cur->w = (hi + 1 > bx1 ? hi + 1 : bx1) - cur->x;
+        cur->h = y - cur->y + 1;
     }
     S.sx = x0;
     S.sy = y0;
@@ -506,9 +534,9 @@ int dvd_menu_json(char *o, size_t cap)
 {
     lock();
     int n = snprintf(o, cap, "{\"spu\":\"%02x\",\"subpicture\":%s,\"area\":[%d,%d,%d,%d],\"sprite\":[%d,%d,%d,%d],"
-                     "\"selected\":%d,\"buttons\":[", S.spu_id, S.have_spu ? "true" : "false", S.ax, S.ay, S.aw, S.ah,
+                     "\"bands\":%d,\"selected\":%d,\"buttons\":[", S.spu_id, S.have_spu ? "true" : "false", S.ax, S.ay, S.aw, S.ah,
                      S.sprite_ok ? S.sx : 0, S.sprite_ok ? S.sy : 0, S.sprite_ok ? S.sw : 0, S.sprite_ok ? S.sh : 0,
-                     S.selected);
+                     S.sprite_ok ? S.n_bands : 0, S.selected);
     for (int i = 0; i < S.n_btn && n < (int)cap; i++) {
         const button_t *b = &S.btn[i];
         n += snprintf(o + n, cap - n, "%s{\"n\":%d,\"x\":[%d,%d],\"y\":[%d,%d],\"nav\":[%u,%u,%u,%u],"
@@ -523,7 +551,8 @@ int dvd_menu_json(char *o, size_t cap)
     return n;
 }
 
-bool dvd_menu_sprite_lock(const uint32_t **px, int *x, int *y, int *w, int *h)
+bool dvd_menu_sprite_lock(const uint32_t **px, int *x, int *y, int *w, int *h, const dvd_sprite_band_t **bands,
+                          int *n_bands)
 {
     lock();
     if (!S.sprite_ok) {
@@ -535,6 +564,8 @@ bool dvd_menu_sprite_lock(const uint32_t **px, int *x, int *y, int *w, int *h)
     *y = S.sy;
     *w = S.sw;
     *h = S.sh;
+    *bands = S.band;
+    *n_bands = S.n_bands;
     return true;
 }
 
