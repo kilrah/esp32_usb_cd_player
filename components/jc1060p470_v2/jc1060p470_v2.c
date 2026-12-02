@@ -25,6 +25,10 @@
 #include "es8311_codec.h"
 #include "esp_attr.h"
 #include "esp_eth.h"
+#include "esp_system.h"
+#include "esp_private/startup_internal.h"
+#include "soc/lp_clkrst_reg.h"
+#include "soc/soc.h"
 #include "hal/mipi_dsi_brg_ll.h"
 #include "hal/mipi_dsi_host_ll.h"
 #include <inttypes.h>
@@ -373,8 +377,29 @@ esp_err_t board_display_init(lv_display_t **disp)
 /* Ethernet: EMAC (RMII) + IP101GR PHY (generic IEEE 802.3 driver)          */
 /* ------------------------------------------------------------------------ */
 
+/*
+ * esp_restart() on the P4 resets the SDMMC host's DMA but not the EMAC's (same reset register, IDF 6.1): after a
+ * software reset (OTA, api/reboot, panic) the EMAC kept receiving frames from the network into the previous image's RX
+ * descriptors and buffers, i.e. into whatever the new image had there. Seen as heap corruption at boot (RX descriptor
+ * status words such as 0x00460321 = a 70-byte frame in freed memory), an "eh_init" stack overflow, OTA updates rolled
+ * back, all depending on the new image's RAM layout. The EMAC is reset before the heap is set up (init_heap: CORE
+ * priority 100), and at shutdown, so that it is also quiet while the bootloader loads the next image.
+ */
+static void emac_reset(void)
+{
+    SET_PERI_REG_MASK(LP_CLKRST_HP_SDMMC_EMAC_RST_CTRL_REG, LP_CLKRST_RST_EN_EMAC);
+    CLEAR_PERI_REG_MASK(LP_CLKRST_HP_SDMMC_EMAC_RST_CTRL_REG, LP_CLKRST_RST_EN_EMAC);
+}
+
+ESP_SYSTEM_INIT_FN(board_emac_reset, CORE, BIT(0), 20)
+{
+    emac_reset();
+    return ESP_OK;
+}
+
 esp_err_t board_eth_init(esp_eth_handle_t *eth)
 {
+    esp_register_shutdown_handler(emac_reset);
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
     eth_esp32_emac_config_t emac_cfg = ETH_ESP32_EMAC_DEFAULT_CONFIG();
     emac_cfg.interface = EMAC_DATA_INTERFACE_RMII;

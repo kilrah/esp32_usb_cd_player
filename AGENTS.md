@@ -14,7 +14,7 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
   = Guition JC1060P470-V2 (always write the -V2: there are three versions and the display only works on V2; ESP32-P4: `build_p4/`, `sdkconfig.p4`, `dependencies.lock.esp32p4`),
   `idf.py --preset p4v3 build` = the same board with a rev 3.x P4 (production silicon, 400 MHz; `build_p4v3/`,
   `sdkconfig.p4v3`; rev < 3 and rev >= 3 binaries don't run on each other; on this PC the rev 3.2 board is COM38, the
-  rev 1.x one COM13; with both on the network, use their IPs: both answer to `cdplayer.local`), `idf.py --preset s31 build`
+  rev 1.x one COM13, another rev 3.x one with an HP BD-ROM drive and Ethernet COM40; with both on the network, use their IPs: both answer to `cdplayer.local`), `idf.py --preset s31 build`
   = ESP32-S31-Function-CoreBoard-1 (preview target; `build_s31/`, `sdkconfig.s31`, `dependencies.lock.esp32s31`; no
   display: `BOARD_HAS_DISPLAY 0` builds `main` without the UI and LVGL; ES8311 default, PCM5102 on GPIO25/23/21/35 as
   a Kconfig option; console on UART0 through the on-board USB-UART bridge, COM29; see the README). The S31's
@@ -100,6 +100,7 @@ the [driver README](https://github.com/kilrah/esp_usb_host_atapi#readme) for the
     audio track was 2:32 too long and its end failed with `Illegal mode for this track`. That's the gap between the
     sessions (lead-out, lead-in, pregap = 11400 sectors), not hidden data. Fixed in driver v0.1.4: TOC entries have
     `end_lba` from the full TOC's session lead-out; the player reads up to `end_lba`.
+  - P4 boards with Ethernet: an OTA update rolled back with "A stack overflow in task eh_init" (ESP-Hosted, which only uses ~1 KB of it), or heap corruption at boot, depending on the new image's RAM layout. `esp_restart()` doesn't reset the EMAC on the P4 (IDF 6.1 resets only the SDMMC DMA in that register), so it kept receiving frames into the old image's RX descriptors (`0x00460321` = descriptor status of a 70-byte frame, found in freed memory). Fixed in `jc1060p470_v2.c`: the EMAC is reset before heap init (`ESP_SYSTEM_INIT_FN`) and at shutdown. Not covered: the bootloader window after a panic (a bootloader hook would need a cable flash).
   - Every CSW timed out forever after an error: data toggle desync after CLEAR_FEATURE. This is fixed in
     `clear_halt()`; see the component README.
 - **Test drives** (all behind the JMicron 152d:2338 USB-IDE bridge):
