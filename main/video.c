@@ -87,6 +87,7 @@ typedef struct {
     uint32_t n_menu;   /* menu subpicture blends (us_menu: their time) */
     uint32_t sl_local, sl_remote, interlaced, no_ref;
     uint32_t decoded, displayed, late, skipped, resync, bytes, n_type[4], preroll_ms, av_hold, av_advance;
+    uint32_t bad_sectors; /* unreadable sectors skipped (medium errors) */
     int64_t us_type[4];
 } stats_t;
 
@@ -285,6 +286,43 @@ static void css_stop(const char *what, uint32_t lba)
     V.css_stop = true;
 }
 
+#define ECC_BLOCK      16                 /* DVD ECC block: the smallest unit a drive fails to read */
+#define BAD_GIVE_UP_US (10 * 1000 * 1000) /* no MPEG pack read for this long: stop (unwritten area, ruined disc) */
+
+/** The last command failed with a medium error: unreadable sectors (bad burn, scratch, unwritten area) */
+static bool medium_error(atapi_host_device_handle_t dev)
+{
+    atapi_sense_t s;
+    return atapi_host_get_last_sense(dev, &s) == ESP_OK && s.key == ATAPI_SENSE_MEDIUM_ERROR;
+}
+
+/**
+ * A chunk the drive couldn't read whole: read it again by ECC block, the unreadable blocks zero-filled (the demux
+ * skips sectors without a pack header, the picture and the sound resync on the next ones), as a player skips a bad
+ * spot. @p bad: sectors zero-filled. Fails on any other error than a medium error.
+ */
+static esp_err_t read_salvage(atapi_host_device_handle_t dev, uint32_t lba, uint32_t n, uint8_t *buf, uint32_t *bad)
+{
+    *bad = 0;
+    for (uint32_t i = 0; i < n;) {
+        uint32_t k = MIN(n - i, ECC_BLOCK - (lba + i) % ECC_BLOCK);
+        if (V.stop) {
+            memset(buf + i * PACK, 0, (n - i) * PACK);
+            break;
+        }
+        esp_err_t err = atapi_host_read_data(dev, lba + i, k, buf + i * PACK);
+        if (err != ESP_OK) {
+            if (!medium_error(dev)) {
+                return err;
+            }
+            memset(buf + i * PACK, 0, k * PACK);
+            *bad += k;
+        }
+        i += k;
+    }
+    return ESP_OK;
+}
+
 /** Title playback: read the cells from the start position, sector ranges straight from the drive */
 static void read_title(void)
 {
@@ -293,6 +331,7 @@ static void read_title(void)
     uint32_t lba = V.start_lba;
     esp_err_t err = ESP_OK;
     bool reauth = false;
+    int64_t bad_since = 0; /* start of the current stretch without MPEG packs (0: none) */
     while (!V.stop && cell <= V.end_cell) {
         const dvd_cell_t *c = &V.title->cells[cell];
         if (lba > c->last_lba) {
@@ -312,6 +351,38 @@ static void read_title(void)
             reauth = true;
             if (dvd_css_reauth(dev, &V.disc->css) == ESP_OK) {
                 err = atapi_host_read_data(dev, lba, n, ch.data);
+            }
+        }
+        if (err != ESP_OK && medium_error(dev)) {
+            uint32_t bad = 0;
+            if (!bad_since) {
+                bad_since = esp_timer_get_time();
+            }
+            err = read_salvage(dev, lba, n, ch.data, &bad);
+            if (err == ESP_OK && bad) {
+                V.st.bad_sectors += bad;
+                ESP_LOGW(TAG, "Unreadable: %"PRIu32" of %"PRIu32" sectors at LBA %"PRIu32" skipped", bad, n, lba);
+            }
+        }
+        if (err == ESP_OK) {
+            /* Every sector of a VOB is an MPEG pack: a stretch without any (unreadable, or blank: an unwritten area
+             * of a recordable disc reads in places) that lasts BAD_GIVE_UP_US stops playback */
+            bool packs = false;
+            for (uint32_t i = 0; i < n && !packs; i++) {
+                const uint8_t *p = ch.data + i * PACK;
+                packs = !p[0] && !p[1] && p[2] == 1 && p[3] == 0xBA;
+            }
+            int64_t now = esp_timer_get_time();
+            if (packs) {
+                bad_since = 0;
+            } else if (!bad_since) {
+                bad_since = now;
+            } else if (now - bad_since > BAD_GIVE_UP_US) {
+                snprintf(V.error, sizeof(V.error), "disc unreadable from LBA %"PRIu32" (%"PRIu32" sectors skipped)",
+                         lba, V.st.bad_sectors);
+                ESP_LOGW(TAG, "%s", V.error);
+                xQueueSend(V.free_chunks, &ch, 0);
+                break;
             }
         }
         if (err != ESP_OK) {
@@ -1282,8 +1353,9 @@ static void control_task(void *arg)
         xSemaphoreTake(V.done, portMAX_DELAY);
     }
     int64_t secs = (esp_timer_get_time() - V.t_start) / 1000000;
-    ESP_LOGI(TAG, "Stopped after %"PRId64" s: %"PRIu32" frames decoded, %"PRIu32" displayed, %"PRIu32" late%s%s",
-             secs, V.st.decoded, V.st.displayed, V.st.late, V.error[0] ? ", error: " : "", V.error);
+    ESP_LOGI(TAG, "Stopped after %"PRId64" s: %"PRIu32" frames decoded, %"PRIu32" displayed, %"PRIu32" late, "
+             "%"PRIu32" unreadable sectors skipped%s%s", secs, V.st.decoded, V.st.displayed, V.st.late,
+             V.st.bad_sectors, V.error[0] ? ", error: " : "", V.error);
 
     xQueueReset(V.free_chunks);
     xQueueReset(V.full_chunks);
@@ -2022,7 +2094,7 @@ int video_status_json(char *out, size_t cap)
     return snprintf(out, cap,
                     "{\"running\":%s,\"fast\":%s,\"path\":\"%s\",\"error\":\"%s\",\"w\":%u,\"h\":%u,\"aspect\":%d,"
                     "\"period_us\":%"PRIu32",\"decoded\":%"PRIu32",\"displayed\":%"PRIu32",\"late\":%"PRIu32","
-                    "\"skipped\":%"PRIu32",\"resync\":%"PRIu32",\"queue\":%u,\"pool\":%d,\"preroll_ms\":%"PRIu32","
+                    "\"skipped\":%"PRIu32",\"resync\":%"PRIu32",\"bad_sectors\":%"PRIu32",\"queue\":%u,\"pool\":%d,\"preroll_ms\":%"PRIu32","
                     "\"title\":%d,\"chapter\":%d,\"chapters\":%d,\"pos_ms\":%"PRIu32",\"duration_ms\":%"PRIu32","
                     "\"audio\":%u,\"av_diff_ms\":%ld,\"av_hold\":%"PRIu32",\"av_advance\":%"PRIu32","
                     "\"a_frames\":%"PRIu32",\"a_starved\":%"PRIu32",\"a_decode_us\":%"PRIu32",\"a_buffered\":%"PRIu32","
@@ -2030,7 +2102,7 @@ int video_status_json(char *out, size_t cap)
                     "\"disp_fps\":%.1f,\"decoder_busy\":%.0f,\"demux_busy\":%.1f,\"repack_ms\":%.1f,\"ppa_ms\":%.1f,\"menu_ms\":%.1f,"
                     "\"read_kBps\":%.0f,\"css_busy\":%.1f,\"worker_busy\":%.0f,\"slices_on_worker\":%.0f,\"deinterlaced_pct\":%.0f,\"refresh_hz\":%.2f,\"refresh_set\":%.2f}}\n",
                     V.running ? "true" : "false", V.fast ? "true" : "false", V.path, V.error, V.w, V.h, V.aspect,
-                    V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync,
+                    V.period_us, s.decoded, s.displayed, s.late, s.skipped, s.resync, s.bad_sectors,
                     V.display_q ? (unsigned)uxQueueMessagesWaiting(V.display_q) : 0, V.pool_n, s.preroll_ms,
                     tm ? V.title->title : 0, tm ? dvd_chapter_at(V.title, V.pos_ms) : 0,
                     tm ? V.title->n_chapters : 0, V.pos_ms, tm ? V.title->duration_ms : 0,
