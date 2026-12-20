@@ -1,7 +1,7 @@
 /*
  * DVD CSS (Content Scramble System): drive authentication, disc and title keys, sector descrambling
  *
- * Adapted from libdvdcss (GPL-2.0-or-later), like the rest of the DVD video experiment on this branch.
+ * Adapted from libdvdcss (GPL-2.0-or-later). The rest of the DVD code is GPL-3.0-or-later.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */

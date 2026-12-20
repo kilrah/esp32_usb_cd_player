@@ -10,7 +10,7 @@
  *         first and then renamed, so a broken upload never leaves a half-written cache file. Files identical to
  *         the stored ones aren't rewritten.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

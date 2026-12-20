@@ -1,4 +1,5 @@
-/* Prints what the PIE probe functions do, to pin down lane orders and saturation */
+/* Prints what the PIE probe functions do, to pin down lane orders and saturation
+ * SPDX-License-Identifier: GPL-3.0-or-later */
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>

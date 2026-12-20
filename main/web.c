@@ -1,7 +1,7 @@
 /*
  * Web UI: player controls and settings in the browser. No authentication (home LAN prototype, like OTA).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

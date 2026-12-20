@@ -1,7 +1,7 @@
 /*
  * I2S audio output (44.1 kHz, 16-bit stereo), see audio_out.h
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <math.h>

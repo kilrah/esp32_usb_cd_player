@@ -1,8 +1,7 @@
-# libmpeg2 0.5.1 (GPL-2.0-or-later) — DVD video experiment
+# libmpeg2 0.5.1 (GPL-2.0-or-later) — DVD video
 
-**License:** libmpeg2 is GPL-2.0-or-later (see [COPYING](COPYING)). Linking it makes the firmware GPL. It is only
-used by the DVD video experiment (`main/video.c`, P4 only) on the `dvd` branch; the rest of the player is
-Apache-2.0 / Unlicense. Decide on the licensing before merging any of this into `main`.
+**License:** libmpeg2 is GPL-2.0-or-later (see [COPYING](COPYING)), compatible with the project's GPL-3.0-or-later.
+It is only used by the DVD video playback (`main/video.c`, P4 only).
 
 Source: Debian's `mpeg2dec_0.5.1.orig.tar.gz` (SHA-256 dee22e893cb5fc2b2b6ebd60b88478ab8556cb3b93f9a0d7ce8f3b61851871d4),
 `libmpeg2/` C sources only (no architecture-specific files, no `convert/`).

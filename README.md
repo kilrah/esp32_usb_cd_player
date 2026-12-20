@@ -31,6 +31,15 @@ Most ESP boards with USB Host support need modification, e.g.
 - On some Devkit-C-like boards with 2 ports the native USB port gets power from the USB-serial port, but through a fuse that causes too much voltage drop at the current a self-powered drive needs, so that also needs bypassing when using e.g. a laptop drive with no external power.
 - Some drives are more suited than others. Some will ignore the speed command and spin at max speed playing audio CDs and be noisy as a result. Some have dynamic balancing that cause a "slipping" sound. Laptop drives are probably preferable.
 
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE). Third-party code keeps its own license, noted in its files:
+[libmpeg2](components/libmpeg2/README.md) and [liba52](components/liba52/README.md) (DVD video, P4 only) and the
+CSS code adapted from libdvdcss ([main/dvd_css.c](main/dvd_css.c)) are GPL-2.0-or-later,
+[minimp3](components/minimp3/README.md) is CC0, the T-Display S3 display init ([components/tdisplay_s3](components/tdisplay_s3))
+is MIT. ESP-IDF and the managed components are mostly Apache-2.0, which is why the firmware as a whole is GPL-3.0
+(GPLv2 can't be combined with Apache-2.0).
+
 # Agent details below
 
 ## Status

@@ -2,7 +2,7 @@
  * Wi-Fi station + Ethernet (boards with BOARD_HAS_ETH) + setup access point + mDNS; starts the OTA/web HTTP
  * server (ota.c)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

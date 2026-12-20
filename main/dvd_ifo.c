@@ -22,7 +22,7 @@
  *     TMAPT: u16 count, u16, u32 last byte, u32 offsets per PGC -> {u8 unit (s), u8, u16 entries, u32 sectors}
  *   Cell and time map sectors are relative to the start of their VOBS.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

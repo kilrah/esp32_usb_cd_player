@@ -1,7 +1,7 @@
 /*
  * Application-level actions (cd_player_main.c) used by the other input paths (web UI)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

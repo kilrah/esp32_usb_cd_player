@@ -6,7 +6,7 @@
  * (mono), ESP32-C6 for Wi-Fi (ESP-Hosted over SDIO).
  * Only the -V2 version: the JC1060P470 exists in three versions, and on the others the display doesn't work.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

@@ -14,7 +14,7 @@
  * The cover (meta.c: cache / Cover Art Archive) is only shown when there is one; the album and title
  * lines then end left of it.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "ui_layout.h"

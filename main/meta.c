@@ -12,7 +12,7 @@
  * Everything network/file related runs in the "meta" task. Responses are kept in PSRAM, cJSON allocates
  * from PSRAM too (internal RAM is tight with Wi-Fi + TLS).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

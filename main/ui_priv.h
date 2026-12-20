@@ -3,7 +3,7 @@
  *
  * All functions run in the LVGL task (inside lvgl_port_lock()).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

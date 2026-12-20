@@ -6,7 +6,7 @@
  * or CONFIG_CD_ADMIN_PASSWORD), nothing is protected. The serial command 'P' clears it (physical access =
  * recovery).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

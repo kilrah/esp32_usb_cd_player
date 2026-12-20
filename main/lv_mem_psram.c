@@ -10,7 +10,7 @@
  * callback context outside internal RAM. ui.c asks for internal RAM while the display is created
  * (lv_mem_prefer_internal); a reallocation keeps a block in the memory it is in.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "lvgl.h"

@@ -185,7 +185,7 @@ void mpeg2_init_fbuf (mpeg2_decoder_t * decoder, uint8_t * current_fbuf[3],
 		      uint8_t * forward_fbuf[3], uint8_t * backward_fbuf[3]);
 void mpeg2_slice (mpeg2_decoder_t * decoder, int code, const uint8_t * buffer);
 
-/* ESP32-P4 (dvd branch): part of each picture's slices decoded by a worker on the other core (slice_mt.c).
+/* ESP32-P4: part of each picture's slices decoded by a worker on the other core (slice_mt.c).
  * mpeg2_slice_dispatch replaces the direct mpeg2_slice() call when set; mpeg2_slices_sync runs when a picture's
  * slices are over (before libmpeg2 reports anything about the picture). */
 extern void (* mpeg2_slice_dispatch) (mpeg2_decoder_t * decoder, int code, const uint8_t * buffer, int len);

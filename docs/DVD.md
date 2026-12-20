@@ -1,10 +1,10 @@
-# DVD-Video playback (experiment, `dvd` branch, ESP32-P4)
+# DVD-Video playback (ESP32-P4)
 
 Plays DVD-Video discs on the Guition JC1060P470-V2 (1024x600 panel) with sound: the disc's menus, title list,
 chapters, seeking, a transport bar over the video. It links **libmpeg2** and **liba52**, both GPL-2.0-or-later
 ([components/libmpeg2/README.md](../components/libmpeg2/README.md),
-[components/liba52/README.md](../components/liba52/README.md)): the firmware built from this branch is GPL. Keep
-it off `main` until the licensing is decided. The CSS code ([main/dvd_css.c](../main/dvd_css.c),
+[components/liba52/README.md](../components/liba52/README.md)); the project is GPL-3.0-or-later (see the
+README's License section). The CSS code ([main/dvd_css.c](../main/dvd_css.c),
 [main/dvd_csstables.h](../main/dvd_csstables.h)) is adapted from libdvdcss, GPL-2.0-or-later too. Only P4 builds
 include it (`HAVE_DVD_VIDEO`).
 

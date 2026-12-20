@@ -5,7 +5,7 @@
  * is driven over serial and the web UI. The drive goes on the USB-A port (USB 2.0 OTG High-Speed).
  * Audio: on-board ES8311 + NS4150B speaker amplifier (mono, default) or an external PCM5102 on the J2 header.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

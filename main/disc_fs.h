@@ -1,7 +1,7 @@
 /*
  * File system of data discs (ISO 9660 / UDF), mounted at DISC_FS_BASE through the VFS
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

@@ -5,7 +5,7 @@
  * The subpicture is decoded once, then rendered with the highlight of the selected button into an ARGB8888 sprite
  * at screen scale, which the display blends over the picture.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

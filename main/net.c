@@ -21,7 +21,7 @@
  *
  * The HTTP server (ota.c) starts with the first IP address on any interface.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

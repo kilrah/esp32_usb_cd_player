@@ -11,7 +11,7 @@
  * Clock: when a write returns, the DMA queue (8 x 512 frames) is about full, so the DAC is 4096 samples behind the
  * end of the frame just written. Between writes the clock is interpolated with esp_timer.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <string.h>

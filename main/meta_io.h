@@ -1,7 +1,7 @@
 /*
  * Metadata cache export / import as a tar archive (see meta_io.c)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

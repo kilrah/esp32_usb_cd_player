@@ -4,7 +4,7 @@
  * The widgets are created and updated by the layout for the display size (ui_layout.h). The text fonts cover
  * Latin-1 and Latin Extended-A; other characters show as '?'.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <inttypes.h>

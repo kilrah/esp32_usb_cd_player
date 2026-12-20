@@ -2,7 +2,7 @@
  * Captive-portal DNS: every A query is answered with the access point's address; other query types get
  * an empty NOERROR answer. Bound to the AP address only, so the station side is not affected.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <string.h>

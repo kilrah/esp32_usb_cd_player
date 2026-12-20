@@ -2,7 +2,7 @@
  * MusicBrainz disc ID: SHA-1 over the hex TOC, base64 with the alphabet "._-" substitutions.
  * A small SHA-1 is included because mbedTLS 4 in IDF 6 no longer exports it.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

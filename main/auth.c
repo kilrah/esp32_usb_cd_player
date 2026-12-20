@@ -1,7 +1,7 @@
 /*
  * Admin password (HTTP Basic authentication), see auth.h
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdlib.h>

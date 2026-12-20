@@ -1,7 +1,7 @@
 /*
  * CD player screen (LVGL, 320x170 landscape)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

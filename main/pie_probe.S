@@ -1,5 +1,6 @@
 /* Semantics probes for PIE instructions: void probe_x(const void *a, const void *b, void *out, int scalar)
- * a0 = a, a1 = b, a2 = out (32 bytes written: two q registers), a3 = scalar */
+ * a0 = a, a1 = b, a2 = out (32 bytes written: two q registers), a3 = scalar
+ * SPDX-License-Identifier: GPL-3.0-or-later */
     .text
 
     .macro PROBE name

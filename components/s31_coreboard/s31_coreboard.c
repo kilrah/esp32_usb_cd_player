@@ -1,7 +1,7 @@
 /*
  * Espressif ESP32-S31-Function-CoreBoard-1: ES8311 codec + NS4150B speaker amplifier (no display)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "board.h"

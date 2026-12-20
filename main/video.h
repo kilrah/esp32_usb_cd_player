@@ -1,5 +1,7 @@
 /*
- * DVD video test (ESP32-P4). Experiment (dvd branch): links libmpeg2, which is GPL.
+ * DVD video (ESP32-P4): libmpeg2 (GPL-2.0-or-later) decoding to the panel.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 #pragma once
 

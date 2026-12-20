@@ -9,7 +9,7 @@
  *   Comparisons: bits 54-52 (1 &, 2 ==, 3 !=, 4 >=, 5 >, 6 <=, 7 <), bit 55 immediate operand.
  *   Registers: 0-15 general (GPRM), 0x80 | n system (SPRM n).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

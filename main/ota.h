@@ -4,7 +4,7 @@
  *   GET  /info  JSON with firmware version, ELF SHA-256, running partition, uptime
  * See tools/ota.py. The web UI's handlers are registered on the same server (web.c).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

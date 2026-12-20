@@ -9,7 +9,7 @@
  *   where there is one
  * - Wi-Fi with firmware update over HTTP (net.c, ota.c, tools/ota.py); LittleFS at /data (storage.c)
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdlib.h>

@@ -15,7 +15,7 @@
  * Settings changed here aren't protected by the web UI's admin password: physical access already allows
  * clearing it (serial command 'P').
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <inttypes.h>

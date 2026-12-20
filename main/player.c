@@ -6,7 +6,7 @@
  * volume and tracks the play position. A generation counter invalidates all
  * buffered chunks on seek / track change / stop.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <inttypes.h>

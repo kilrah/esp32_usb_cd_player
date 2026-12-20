@@ -16,7 +16,7 @@
  *   up, down, left, right (6 bits each, in a byte); command (8 bytes). With 2 or 3 button groups (one per display
  *   type: 0 4:3, 1 wide, 2 letterbox, 3 pan-scan), the table is split in 18 or 12 entries per group.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <limits.h>

@@ -3,7 +3,7 @@
  *
  * Panel init sequence and timings from the board vendor's demo (as used in the p4_edge_enhancer project).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "board.h"

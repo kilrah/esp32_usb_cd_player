@@ -1,7 +1,7 @@
 /*
  * LittleFS on the "storage" partition, mounted at /data
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

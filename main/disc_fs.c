@@ -1,7 +1,7 @@
 /*
  * File system of data discs (ISO 9660 / UDF): mount/unmount with the disc, web endpoints to browse and read it.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

@@ -7,7 +7,7 @@
  *
  * No authentication: anyone on the LAN can flash the device. Fine for a home network prototype.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

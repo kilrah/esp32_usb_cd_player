@@ -18,7 +18,7 @@
  * [list] opens the track list over the whole screen; tapping a track plays it. [settings] opens the settings /
  * status menu (ui_menu.c).
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include "ui_layout.h"

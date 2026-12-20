@@ -2,7 +2,7 @@
  * LittleFS on the "storage" partition, mounted at /data. Meant for cached metadata
  * (track lists, cover art) fetched from the internet.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

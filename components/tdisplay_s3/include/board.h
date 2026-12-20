@@ -3,7 +3,7 @@
  *
  * LilyGO T-Display S3: 320x170 ST7789, no touch, AW9364 backlight (16 levels), external PCM5102 DAC.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

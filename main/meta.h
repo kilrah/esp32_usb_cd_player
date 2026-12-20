@@ -7,7 +7,7 @@
  * Without a cache entry, the disc is looked up online as soon as Wi-Fi is connected. Results are handed
  * to the player (player_set_metadata()) and the cover to the UI.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

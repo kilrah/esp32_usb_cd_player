@@ -6,7 +6,7 @@
  * returned cell. The VM loads PGCs into a buffer the pipeline isn't using, so a command that doesn't link
  * anywhere (a button that only sets a register) leaves playback alone.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once

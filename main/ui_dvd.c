@@ -6,7 +6,7 @@
  * whose bar rows are copied into an overlay buffer by a replacement flush callback; the video blends that buffer
  * over its pictures while the bar is shown.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

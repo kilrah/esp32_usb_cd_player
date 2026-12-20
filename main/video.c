@@ -1,12 +1,12 @@
 /*
- * DVD video test (ESP32-P4): MPEG-2 program stream from a VOB on the disc -> libmpeg2 -> PPA -> panel.
- *
- * Experiment (dvd branch): links libmpeg2, which is GPL-2.0-or-later (see components/libmpeg2/README.md).
+ * DVD video (ESP32-P4): MPEG-2 program stream from a VOB on the disc -> libmpeg2 -> PPA -> panel.
  *
  * Tasks: reader (core 0) reads 64 KB chunks of the VOB with atapi_fs; decoder (core 1) demuxes the video PES
  * packets and runs libmpeg2 into a pool of frame buffers; display (core 0) repacks a frame from planar I420 to the
  * PPA's packed YUV420, and the PPA converts it to RGB565 and scales it into the panel's frame buffer. LVGL is
  * stopped meanwhile.
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #include <stdio.h>

@@ -2,7 +2,7 @@
  * Minimal captive-portal DNS server for the setup access point: answers every A query with the AP's
  * address, so phones show the "sign in to network" page (the web UI) after joining.
  *
- * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
 #pragma once
